@@ -19,6 +19,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -30,9 +31,23 @@ import (
 // DialTimeout bounds how long we wait to reach a network printer.
 const DialTimeout = 8 * time.Second
 
-// WriteTimeout bounds how long a network write may block (a printer with a full
-// buffer / paper out can otherwise hang the send indefinitely).
-const WriteTimeout = 30 * time.Second
+// StallTimeout is how long a send may go with the printer taking NO data
+// before it is given up. It is a no-progress limit, not a total: a printer that
+// pauses for a paper roll change and then reads again finishes normally, while
+// one that has stopped for good is reset after this long. Owner's option B
+// (2026-12-21) put it at 45-60 s; 45 keeps a job inside the server's 2-minute
+// lease with room for the wait behind an earlier job. A var for the tests.
+var StallTimeout = 45 * time.Second
+
+// progressTick is how often a stalled send re-checks whether the printer has
+// taken anything.
+const progressTick = 200 * time.Millisecond
+
+// Dial opens the TCP connection to a printer. A var so a test can put a fake
+// printer behind it.
+var Dial = func(hostPort string, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout("tcp", hostPort, timeout)
+}
 
 // Send delivers data to the printer identified by target and returns THE
 // NUMBER OF BYTES THAT REACHED IT.
@@ -43,18 +58,38 @@ const WriteTimeout = 30 * time.Second
 // The count is what lets the caller ack a terminal `failed{partial}` instead.
 // On error the count is the bytes written before it, and may be > 0.
 func Send(target string, data []byte) (int, error) {
+	return SendContext(context.Background(), target, data)
+}
+
+// SendParts is SendContext with no deadline of its own.
+func SendParts(target string, parts ...[]byte) (int, error) {
+	return SendContext(context.Background(), target, parts...)
+}
+
+// SendContext is Send for a stream in several parts (the daemon sends a job's
+// image and its feed+cut trailer as two): one connection or open, the parts
+// written in order, so a stall is named by the part it hit.
+//
+// On tcp:// it does not return until the printer has acknowledged EVERY byte
+// (Linux SIOCOUTQ; see unacked) — a write that returns has only handed bytes
+// to this box's kernel, and the next job must not be dialled while this one is
+// still in flight. It gives up only when the printer takes nothing for
+// StallTimeout, or ctx ends; then the count is what the printer acknowledged,
+// and the connection is reset rather than closed so the kernel stops feeding
+// the dead job's tail into the printer. The caller closes the job off.
+func SendContext(ctx context.Context, target string, parts ...[]byte) (int, error) {
 	switch {
 	case strings.HasPrefix(target, "tcp://"):
-		return sendTCP(strings.TrimPrefix(target, "tcp://"), data)
+		return sendTCP(ctx, strings.TrimPrefix(target, "tcp://"), parts)
 	case strings.HasPrefix(target, "usb://"):
 		// usb:///dev/usb/lp0 -> /dev/usb/lp0  (strip scheme, keep leading slash)
-		return sendUSB(strings.TrimPrefix(target, "usb://"), data)
+		return sendUSB(strings.TrimPrefix(target, "usb://"), parts)
 	case strings.HasPrefix(target, "usb:"):
 		// usb:/dev/usb/lp0 — the form the discovery sweep reports, so a manager
 		// can paste a swept address straight into the printer form.
-		return sendUSB(strings.TrimPrefix(target, "usb:"), data)
+		return sendUSB(strings.TrimPrefix(target, "usb:"), parts)
 	case strings.HasPrefix(target, "file://"):
-		return sendDevice(strings.TrimPrefix(target, "file://"), data)
+		return sendDevice(strings.TrimPrefix(target, "file://"), parts)
 	case strings.Contains(target, "://"):
 		return 0, fmt.Errorf("unsupported printer scheme in %q (use tcp://, usb://, or file://)", target)
 	case strings.HasPrefix(target, "/dev/"):
@@ -62,29 +97,118 @@ func Send(target string, data []byte) (int, error) {
 		// `usb:` scheme existed, and the one an operator types. It gets the
 		// hardened device path, not the file path: nothing may ever CREATE a
 		// node under /dev.
-		return sendUSB(target, data)
+		return sendUSB(target, parts)
 	default:
 		// Bare path: raw file (a capture sink, a dry run).
-		return sendDevice(target, data)
+		return sendDevice(target, parts)
 	}
 }
 
-func sendTCP(hostPort string, data []byte) (int, error) {
+func total(parts [][]byte) int {
+	t := 0
+	for _, p := range parts {
+		t += len(p)
+	}
+	return t
+}
+
+// writeParts writes each part with a fresh deadline and names the part that
+// stopped, so "the image stalled" and "the cut never arrived" read differently.
+func writeParts(w interface {
+	Write([]byte) (int, error)
+}, setDeadline func(time.Time) error, parts [][]byte) (int, error) {
+	sent := 0
+	for i, p := range parts {
+		if setDeadline != nil {
+			if err := setDeadline(time.Now().Add(StallTimeout)); err != nil {
+				return sent, fmt.Errorf("set write deadline: %w", err)
+			}
+		}
+		n, err := w.Write(p)
+		sent += n
+		if err != nil {
+			return sent, fmt.Errorf("part %d of %d stopped at %d of %d bytes (%d of %d bytes accepted by this box): %w",
+				i+1, len(parts), n, len(p), sent, total(parts), err)
+		}
+	}
+	return sent, nil
+}
+
+func sendTCP(ctx context.Context, hostPort string, parts [][]byte) (int, error) {
 	conn, err := dialTCP(hostPort)
 	if err != nil {
 		return 0, err
 	}
-	defer conn.Close()
-	if err := conn.SetWriteDeadline(time.Now().Add(WriteTimeout)); err != nil {
-		return 0, fmt.Errorf("set write deadline: %w", err)
+	sent := 0
+	acked := func() int {
+		if q, ok := unacked(conn); ok && q <= sent {
+			return sent - q
+		}
+		return sent
 	}
-	// net.Conn.Write reports how much of data made it out before any error;
-	// that count is propagated verbatim.
-	n, err := conn.Write(data)
-	if err != nil {
-		return n, fmt.Errorf("write to printer %s (%d of %d bytes sent): %w", hostPort, n, len(data), err)
+	lastAcked, lastProgress := 0, time.Now()
+	// progress reports why to give up, or nil while the printer is still
+	// taking data (or has been silent for less than StallTimeout).
+	progress := func() error {
+		if a := acked(); a > lastAcked {
+			lastAcked, lastProgress = a, time.Now()
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("gave up with %d of %d bytes acknowledged by the printer: %w", lastAcked, total(parts), err)
+		}
+		if time.Since(lastProgress) > StallTimeout {
+			return fmt.Errorf("the printer took no data for %s: %d of %d bytes acknowledged by it", StallTimeout, lastAcked, total(parts))
+		}
+		return nil
 	}
-	return n, nil
+	giveUp := func(err error) (int, error) {
+		n := acked()
+		abort(conn)
+		return n, fmt.Errorf("write to printer %s: %w", hostPort, err)
+	}
+
+	for i, p := range parts {
+		for len(p) > 0 {
+			if err := conn.SetWriteDeadline(time.Now().Add(progressTick)); err != nil {
+				return giveUp(fmt.Errorf("set write deadline: %w", err))
+			}
+			n, werr := conn.Write(p)
+			sent += n
+			p = p[n:]
+			if werr != nil {
+				var ne net.Error
+				if !errors.As(werr, &ne) || !ne.Timeout() {
+					return giveUp(fmt.Errorf("part %d of %d: %w", i+1, len(parts), werr))
+				}
+			}
+			if err := progress(); err != nil {
+				return giveUp(fmt.Errorf("part %d of %d (%d of %d bytes accepted by this box): %w",
+					i+1, len(parts), sent, total(parts), err))
+			}
+		}
+	}
+	// Every byte is with this box's kernel; wait until the printer has them
+	// all. A paused printer (a roll change) just takes longer here.
+	for {
+		if q, ok := unacked(conn); !ok || q == 0 {
+			break
+		}
+		if err := progress(); err != nil {
+			return giveUp(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	conn.Close()
+	return sent, nil
+}
+
+// abort closes with a reset (SO_LINGER 0) so bytes still queued on this box
+// are dropped instead of trickling into the printer after we gave up.
+func abort(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	conn.Close()
 }
 
 func dialTCP(hostPort string) (net.Conn, error) {
@@ -92,14 +216,14 @@ func dialTCP(hostPort string) (net.Conn, error) {
 	if !strings.Contains(hostPort, ":") {
 		hostPort += ":9100"
 	}
-	conn, err := net.DialTimeout("tcp", hostPort, DialTimeout)
+	conn, err := Dial(hostPort, DialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("connect to printer %s: %w", hostPort, err)
 	}
 	return conn, nil
 }
 
-func sendDevice(path string, data []byte) (int, error) {
+func sendDevice(path string, parts [][]byte) (int, error) {
 	if path == "" {
 		return 0, fmt.Errorf("empty device/file path")
 	}
@@ -111,9 +235,9 @@ func sendDevice(path string, data []byte) (int, error) {
 		return 0, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
-	n, err := f.Write(data)
+	n, err := writeParts(f, nil, parts)
 	if err != nil {
-		return n, fmt.Errorf("write %s (%d of %d bytes sent): %w", path, n, len(data), err)
+		return n, fmt.Errorf("write %s: %w", path, err)
 	}
 	return n, nil
 }
@@ -128,7 +252,7 @@ func sendDevice(path string, data []byte) (int, error) {
 var USBOpenTimeout = 8 * time.Second
 
 // sendUSB writes an ESC/POS stream to a USB printer-class device node.
-func sendUSB(path string, data []byte) (int, error) {
+func sendUSB(path string, parts [][]byte) (int, error) {
 	if path == "" {
 		return 0, fmt.Errorf("empty USB device path (expected usb:/dev/usb/lp0)")
 	}
@@ -141,12 +265,15 @@ func sendUSB(path string, data []byte) (int, error) {
 	// Best-effort: a character device is often not pollable, in which case the
 	// runtime answers ErrNoDeadline and the write is bounded by the daemon's
 	// 60 s job budget instead. Not an error either way.
-	if err := f.SetWriteDeadline(time.Now().Add(WriteTimeout)); err != nil && !errors.Is(err, os.ErrNoDeadline) {
-		return 0, fmt.Errorf("set write deadline on %s: %w", path, err)
+	setDeadline := func(t time.Time) error {
+		if err := f.SetWriteDeadline(t); err != nil && !errors.Is(err, os.ErrNoDeadline) {
+			return fmt.Errorf("on %s: %w", path, err)
+		}
+		return nil
 	}
-	n, err := f.Write(data)
+	n, err := writeParts(f, setDeadline, parts)
 	if err != nil {
-		return n, fmt.Errorf("write %s (%d of %d bytes sent): %w", path, n, len(data), err)
+		return n, fmt.Errorf("write %s: %w", path, err)
 	}
 	return n, nil
 }
