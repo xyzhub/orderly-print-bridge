@@ -40,14 +40,15 @@ type fakePrinter struct {
 func newFakePrinter(t *testing.T) *fakePrinter {
 	t.Helper()
 	p := &fakePrinter{stalls: map[int]int{}, refuse: map[int]bool{}, release: make(chan struct{})}
-	oldDial, oldWrite, oldDrain := transport.Dial, transport.WriteTimeout, transport.DrainTimeout
+	oldDial, oldStall := transport.Dial, transport.StallTimeout
 	transport.Dial = p.dial
-	transport.WriteTimeout = 150 * time.Millisecond
-	transport.DrainTimeout = 150 * time.Millisecond
+	// Comfortably above a slow CI scheduler gap between two reads of a
+	// printer that IS reading, so only a real stall trips it.
+	transport.StallTimeout = 500 * time.Millisecond
 	t.Cleanup(func() {
 		close(p.release)
 		p.wg.Wait()
-		transport.Dial, transport.WriteTimeout, transport.DrainTimeout = oldDial, oldWrite, oldDrain
+		transport.Dial, transport.StallTimeout = oldDial, oldStall
 	})
 	return p
 }
@@ -103,6 +104,17 @@ func (p *fakePrinter) dial(string, time.Duration) (net.Conn, error) {
 }
 
 func (p *fakePrinter) bytes() []byte {
+	// The last connection records its final read just after the daemon's
+	// write returns; wait for it rather than read a buffer mid-append.
+	p.mu.Lock()
+	last := p.prev
+	p.mu.Unlock()
+	if last != nil {
+		select {
+		case <-last:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]byte(nil), p.got.Bytes()...)

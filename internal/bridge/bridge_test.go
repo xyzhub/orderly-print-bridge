@@ -144,7 +144,7 @@ func TestPartialWriteIsTerminalAndNeverRequeued(t *testing.T) {
 	b := newBridge(t, srv, printer)
 
 	sends := 0
-	b.Send = func(string, ...[]byte) (int, error) {
+	b.Send = func(context.Context, string, ...[]byte) (int, error) {
 		sends++
 		return 137, errors.New("write to printer 192.168.1.50:9100 (137 of 4096 bytes sent): connection reset by peer")
 	}
@@ -193,7 +193,7 @@ func TestZeroByteFailureIsRetryable(t *testing.T) {
 	srv := apitest.New(t)
 	printer, _ := fileSink(t, width)
 	b := newBridge(t, srv, printer)
-	b.Send = func(string, ...[]byte) (int, error) {
+	b.Send = func(context.Context, string, ...[]byte) (int, error) {
 		return 0, errors.New("connect to printer 192.168.1.50:9100: connection refused")
 	}
 	srv.Enqueue(api.Job{ID: "job_off", Kind: api.KindReceipt, Printer: &printer, Dots: width},
@@ -222,9 +222,9 @@ func TestWidthMismatchAcksRenderFailedAndNeverResamples(t *testing.T) {
 	b := newBridge(t, srv, printer)
 
 	sends := 0
-	b.Send = func(target string, data ...[]byte) (int, error) {
+	b.Send = func(ctx context.Context, target string, data ...[]byte) (int, error) {
 		sends++
-		return transport.SendParts(target, data...)
+		return transport.SendContext(ctx, target, data...)
 	}
 
 	srv.Enqueue(api.Job{ID: "job_wide", Kind: api.KindReceipt, Printer: &printer, Dots: 512},
@@ -393,7 +393,7 @@ func TestJobThatOverrunsTheAckWindowAcksTimeout(t *testing.T) {
 	printer, _ := fileSink(t, 512)
 	b := newBridge(t, srv, printer)
 	b.AckTimeout = 50 * time.Millisecond
-	b.Send = func(string, ...[]byte) (int, error) {
+	b.Send = func(context.Context, string, ...[]byte) (int, error) {
 		time.Sleep(2 * time.Second)
 		return 0, nil
 	}
@@ -476,7 +476,7 @@ func TestAcksUseTheServersVocabularyAndDropTheAlias(t *testing.T) {
 	srv := apitest.New(t)
 	printer, _ := fileSink(t, 512)
 	b := newBridge(t, srv, printer)
-	b.Send = func(string, ...[]byte) (int, error) { return 0, errors.New("connection refused") }
+	b.Send = func(context.Context, string, ...[]byte) (int, error) { return 0, errors.New("connection refused") }
 	srv.Enqueue(api.Job{ID: "j1", Kind: api.KindReceipt, Printer: &printer, Dots: 512}, makePNG(t, 512, 80))
 	srv.Enqueue(api.Job{ID: "j2", Kind: api.KindReceipt, Printer: &printer, Dots: 512}, makePNG(t, 576, 80))
 	_ = b.Tick(context.Background())

@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"io"
 	"net"
 	"syscall"
 	"testing"
@@ -34,17 +33,28 @@ func listenSmall(t *testing.T) net.Listener {
 	return ln
 }
 
-func setTimeouts(t *testing.T, write, drain time.Duration) {
+func setStall(t *testing.T, d time.Duration) {
 	t.Helper()
-	ow, od := WriteTimeout, DrainTimeout
-	WriteTimeout, DrainTimeout = write, drain
-	t.Cleanup(func() { WriteTimeout, DrainTimeout = ow, od })
+	old := StallTimeout
+	StallTimeout = d
+	t.Cleanup(func() { StallTimeout = old })
 }
 
-// A write that stalls with our own bytes still unsent reports only what the
-// printer acknowledged, not what this box's kernel accepted.
+func dialWithSndbuf(t *testing.T, size int) {
+	t.Helper()
+	old := Dial
+	Dial = func(hostPort string, timeout time.Duration) (net.Conn, error) {
+		d := net.Dialer{Timeout: timeout, Control: withBuf(syscall.SO_SNDBUF, size)}
+		return d.Dial("tcp", hostPort)
+	}
+	t.Cleanup(func() { Dial = old })
+}
+
+// A printer that stops for good is given up after StallTimeout with no
+// progress, and only what it acknowledged counts — not what this box's kernel
+// accepted.
 func TestStalledWriteCountsOnlyAcknowledgedBytes(t *testing.T) {
-	setTimeouts(t, 300*time.Millisecond, 300*time.Millisecond)
+	setStall(t, 300*time.Millisecond)
 	ln := listenSmall(t)
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -66,19 +76,13 @@ func TestStalledWriteCountsOnlyAcknowledgedBytes(t *testing.T) {
 	}
 }
 
-// A printer that pauses longer than DrainTimeout (a paper roll change) after
-// the whole job is already with this box's kernel has NOT failed: the send
-// succeeds, the connection is closed normally, and every byte arrives once
-// the printer reads again. No reset, so no cut-short slip and no recovery.
-func TestPausedPrinterStillGetsTheWholeJob(t *testing.T) {
-	setTimeouts(t, 2*time.Second, 200*time.Millisecond)
-	oldDial := Dial
-	Dial = func(hostPort string, timeout time.Duration) (net.Conn, error) {
-		d := net.Dialer{Timeout: timeout, Control: withBuf(syscall.SO_SNDBUF, 1<<20)}
-		return d.Dial("tcp", hostPort)
-	}
-	t.Cleanup(func() { Dial = oldDial })
-
+// A paper roll change: the printer stops taking data for a while (the real
+// case is 40 s against a 45 s StallTimeout; scaled here to 1.2 s against
+// 1.5 s), then reads again, slowly. The send must finish, with every byte
+// delivered and no reset — however long the whole job takes.
+func TestRollChangePauseFinishesWithoutReset(t *testing.T) {
+	setStall(t, 1500*time.Millisecond)
+	dialWithSndbuf(t, 4096) // the job cannot hide in this box's kernel
 	ln := listenSmall(t)
 	got := make(chan int, 1)
 	go func() {
@@ -88,17 +92,25 @@ func TestPausedPrinterStillGetsTheWholeJob(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		time.Sleep(700 * time.Millisecond) // the roll change
-		n, _ := io.Copy(io.Discard, c)
-		got <- int(n)
+		time.Sleep(1200 * time.Millisecond) // the roll change
+		total, buf := 0, make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			total += n
+			if err != nil {
+				break
+			}
+			time.Sleep(30 * time.Millisecond) // a slow head
+		}
+		got <- total
 	}()
 
-	data := make([]byte, 64<<10)
-	n, err := SendParts("tcp://"+ln.Addr().String(), data[:60<<10], data[60<<10:])
+	data := make([]byte, 96<<10)
+	n, err := SendParts("tcp://"+ln.Addr().String(), data[:90<<10], data[90<<10:])
 	if err != nil || n != len(data) {
 		t.Fatalf("a paused printer is not a failure: want %d bytes and no error, got %d, %v", len(data), n, err)
 	}
 	if r := <-got; r != len(data) {
-		t.Fatalf("the printer read %d bytes after its pause, want all %d", r, len(data))
+		t.Fatalf("the printer read %d bytes, want all %d (a reset would cut it short)", r, len(data))
 	}
 }

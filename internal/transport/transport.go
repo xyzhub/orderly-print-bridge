@@ -19,6 +19,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -30,20 +31,17 @@ import (
 // DialTimeout bounds how long we wait to reach a network printer.
 const DialTimeout = 8 * time.Second
 
-// WriteTimeout bounds how long ONE network write may block (a printer with a
-// full buffer / paper out can otherwise hang the send indefinitely). Each part
-// of SendParts gets its own. A var so a test need not wait 30 s.
-//
-// Not raised on purpose: on Ariash's printers 8,411 of 8,538 printed jobs
-// went from claim to ack in under 5 s, and every stalled write made no
-// progress at all for the whole 30 s — a printer that has stopped reading, not
-// a slow one. A longer wait would only eat the 60 s ack budget.
-var WriteTimeout = 30 * time.Second
+// StallTimeout is how long a send may go with the printer taking NO data
+// before it is given up. It is a no-progress limit, not a total: a printer that
+// pauses for a paper roll change and then reads again finishes normally, while
+// one that has stopped for good is reset after this long. Owner's option B
+// (2026-12-21) put it at 45-60 s; 45 keeps a job inside the server's 2-minute
+// lease with room for the wait behind an earlier job. A var for the tests.
+var StallTimeout = 45 * time.Second
 
-// DrainTimeout bounds how long a TCP send waits, after its last write, for the
-// printer to acknowledge every byte. Normal jobs drain in well under a second;
-// one that does not (a paused printer) still counts as sent — see sendTCP.
-var DrainTimeout = 15 * time.Second
+// progressTick is how often a stalled send re-checks whether the printer has
+// taken anything.
+const progressTick = 200 * time.Millisecond
 
 // Dial opens the TCP connection to a printer. A var so a test can put a fake
 // printer behind it.
@@ -60,23 +58,29 @@ var Dial = func(hostPort string, timeout time.Duration) (net.Conn, error) {
 // The count is what lets the caller ack a terminal `failed{partial}` instead.
 // On error the count is the bytes written before it, and may be > 0.
 func Send(target string, data []byte) (int, error) {
-	return SendParts(target, data)
+	return SendContext(context.Background(), target, data)
 }
 
-// SendParts is Send for a stream in several parts (the daemon sends a job's
-// image and its feed+cut trailer as two): one connection or open, one write per
-// part, each with its own WriteTimeout. The count is the total across parts.
-//
-// On tcp:// it also waits, after the last write, up to DrainTimeout for the
-// printer to acknowledge every byte (Linux; see unacked), so the next job is
-// not dialled while this one is still in flight. When a WRITE fails (some of
-// our bytes never left this box) the count is lowered to what the printer
-// acknowledged and the connection is reset rather than closed, so the kernel
-// does not keep feeding the dead job's tail into the printer.
+// SendParts is SendContext with no deadline of its own.
 func SendParts(target string, parts ...[]byte) (int, error) {
+	return SendContext(context.Background(), target, parts...)
+}
+
+// SendContext is Send for a stream in several parts (the daemon sends a job's
+// image and its feed+cut trailer as two): one connection or open, the parts
+// written in order, so a stall is named by the part it hit.
+//
+// On tcp:// it does not return until the printer has acknowledged EVERY byte
+// (Linux SIOCOUTQ; see unacked) — a write that returns has only handed bytes
+// to this box's kernel, and the next job must not be dialled while this one is
+// still in flight. It gives up only when the printer takes nothing for
+// StallTimeout, or ctx ends; then the count is what the printer acknowledged,
+// and the connection is reset rather than closed so the kernel stops feeding
+// the dead job's tail into the printer. The caller closes the job off.
+func SendContext(ctx context.Context, target string, parts ...[]byte) (int, error) {
 	switch {
 	case strings.HasPrefix(target, "tcp://"):
-		return sendTCP(strings.TrimPrefix(target, "tcp://"), parts)
+		return sendTCP(ctx, strings.TrimPrefix(target, "tcp://"), parts)
 	case strings.HasPrefix(target, "usb://"):
 		// usb:///dev/usb/lp0 -> /dev/usb/lp0  (strip scheme, keep leading slash)
 		return sendUSB(strings.TrimPrefix(target, "usb://"), parts)
@@ -116,7 +120,7 @@ func writeParts(w interface {
 	sent := 0
 	for i, p := range parts {
 		if setDeadline != nil {
-			if err := setDeadline(time.Now().Add(WriteTimeout)); err != nil {
+			if err := setDeadline(time.Now().Add(StallTimeout)); err != nil {
 				return sent, fmt.Errorf("set write deadline: %w", err)
 			}
 		}
@@ -130,47 +134,72 @@ func writeParts(w interface {
 	return sent, nil
 }
 
-func sendTCP(hostPort string, parts [][]byte) (int, error) {
+func sendTCP(ctx context.Context, hostPort string, parts [][]byte) (int, error) {
 	conn, err := dialTCP(hostPort)
 	if err != nil {
 		return 0, err
 	}
-	sent, err := writeParts(conn, conn.SetWriteDeadline, parts)
-	if err != nil {
-		// Our own bytes are still unsent: only what the printer acknowledged
-		// counts, and the reset below discards the rest so it never trickles
-		// into the printer after we gave up.
+	sent := 0
+	acked := func() int {
 		if q, ok := unacked(conn); ok && q <= sent {
-			sent -= q
+			return sent - q
 		}
-		abort(conn)
-		return sent, fmt.Errorf("write to printer %s: %w", hostPort, err)
+		return sent
 	}
-	// Every byte is with this box's kernel. Wait for the printer to take them,
-	// but a printer that is merely paused (a paper roll change) is NOT a
-	// failure: the job is whole, so the connection closes normally and the
-	// kernel keeps delivering once the printer reads again — the outcome this
-	// had before the drain existed. Never a reset, never a recovery here.
-	drain(conn)
-	conn.Close()
-	return sent, nil
-}
-
-// drain waits until the printer has acknowledged every byte, or DrainTimeout.
-// Where the kernel cannot say (not Linux, not a TCP socket), it returns at once.
-// It reports whether everything was acknowledged.
-func drain(conn net.Conn) bool {
-	deadline := time.Now().Add(DrainTimeout)
-	for {
-		q, ok := unacked(conn)
-		if !ok || q == 0 {
-			return true
+	lastAcked, lastProgress := 0, time.Now()
+	// progress reports why to give up, or nil while the printer is still
+	// taking data (or has been silent for less than StallTimeout).
+	progress := func() error {
+		if a := acked(); a > lastAcked {
+			lastAcked, lastProgress = a, time.Now()
 		}
-		if time.Now().After(deadline) {
-			return false
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("gave up with %d of %d bytes acknowledged by the printer: %w", lastAcked, total(parts), err)
+		}
+		if time.Since(lastProgress) > StallTimeout {
+			return fmt.Errorf("the printer took no data for %s: %d of %d bytes acknowledged by it", StallTimeout, lastAcked, total(parts))
+		}
+		return nil
+	}
+	giveUp := func(err error) (int, error) {
+		n := acked()
+		abort(conn)
+		return n, fmt.Errorf("write to printer %s: %w", hostPort, err)
+	}
+
+	for i, p := range parts {
+		for len(p) > 0 {
+			if err := conn.SetWriteDeadline(time.Now().Add(progressTick)); err != nil {
+				return giveUp(fmt.Errorf("set write deadline: %w", err))
+			}
+			n, werr := conn.Write(p)
+			sent += n
+			p = p[n:]
+			if werr != nil {
+				var ne net.Error
+				if !errors.As(werr, &ne) || !ne.Timeout() {
+					return giveUp(fmt.Errorf("part %d of %d: %w", i+1, len(parts), werr))
+				}
+			}
+			if err := progress(); err != nil {
+				return giveUp(fmt.Errorf("part %d of %d (%d of %d bytes accepted by this box): %w",
+					i+1, len(parts), sent, total(parts), err))
+			}
+		}
+	}
+	// Every byte is with this box's kernel; wait until the printer has them
+	// all. A paused printer (a roll change) just takes longer here.
+	for {
+		if q, ok := unacked(conn); !ok || q == 0 {
+			break
+		}
+		if err := progress(); err != nil {
+			return giveUp(err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	conn.Close()
+	return sent, nil
 }
 
 // abort closes with a reset (SO_LINGER 0) so bytes still queued on this box

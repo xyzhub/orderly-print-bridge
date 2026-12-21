@@ -345,20 +345,27 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   printer's own feed and cut, then `ESC @`. Until that recovery is delivered,
   jobs for that printer ack retryable `offline` with zero bytes. *Not yet
   bench-verified on the Ariash heads.*
-- **The image and the feed+cut are two writes**, each with its own 30 s
-  deadline, so "stalled in the image" and "the cut never arrived" read
-  differently in `lastError`. On Linux a TCP send then waits up to 15 s for the
-  printer to acknowledge every byte (`SIOCOUTQ`). A printer that is only
-  paused (a roll change) with the whole job already queued is not a failure:
-  the connection closes normally and the job finishes after the pause. Only a
-  write that stalls with our bytes unsent counts just the acknowledged bytes
-  and resets the socket, so the kernel stops feeding the dead job.
-- **One send at a time per printer, after the last job had time to print**
-  (estimated at 800 rows/s + 0.5 s), and the discovery sweep skips a printer
-  that is mid-job. A zero-byte send (refused, no route, dial timeout) is
-  retried in place after 1, 2, 4, 8 s, within 20 s, before acking `offline`;
-  after that the printer is marked down and gets one attempt per job until a
-  send gets through, so a dead kitchen printer cannot starve the receipts.
+- **A job is done only when the printer has every byte.** The image and the
+  feed+cut are two writes (so "stalled in the image" and "the cut never
+  arrived" read differently in `lastError`); on Linux the send then waits
+  until the printer has acknowledged every byte (`SIOCOUTQ`). There is no
+  fixed time limit: a printer that pauses (a paper roll change) and reads
+  again finishes normally. The send is given up only when the printer has
+  taken **nothing for 45 s** (`transport.StallTimeout`); then the socket is
+  reset, the job acks `failed{partial}` with the acknowledged count, and the
+  close-off above goes before the next job.
+- **One job at a time per printer, at least 2.5 s apart.** The next job waits
+  until the previous one is wholly taken, then `MinJobGap` (2.5 s, or the
+  estimated print time of a long job at 800 rows/s if longer): at Ariash a job
+  sent within 5 s of the last stalled ~5x as often. A job that cannot start
+  within 40 s of its claim acks retryable `offline` with zero bytes. A printer
+  that is still taking a job does not stop the loop: after 5 s the job is left
+  to its printer's goroutine (which acks it) and the other printers keep
+  printing. The discovery sweep skips a printer that is mid-job.
+- **A zero-byte send** (refused, no route, dial timeout) is retried in place
+  after 1, 2, 4, 8 s, within 20 s, before acking `offline`; after that the
+  printer is marked down and gets one attempt per job until a send gets
+  through, so a dead kitchen printer cannot starve the receipts.
 - **An artifact whose width ≠ the printer's `widthDots` acks
   `failed{render_failed}` and prints nothing.** It is never resampled.
 - **A welcome slip is never sent blind.** Port 9100 is JetDirect, so the first
@@ -367,7 +374,9 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   the one candidate that answers the ESC/POS identity query `GS I`.
   > **Whether the Bixolon SRP-E300 answers `GS I` is UNKNOWN** as of this
   > build. It has not been tried on a bench. Do not assume it replies.
-- **Every job is acked within 60 s** or acked `failed{timeout}`.
+- **Every job is acked within 100 s** of its claim or acked `failed{timeout}`
+  (it was 60 s; the 45 s no-progress limit needs the room). The server's
+  2-minute lease reclaim must never be reached: a reclaimed job prints twice.
 - **A 401 stops the polling, never the process.** One loud line names the fix,
   then the heartbeat alone retries at **1 → 2 → 5 → 10 minutes** (±10 % jitter,
   10 minutes thereafter, forever), re-reading `bridge.json` before each try so

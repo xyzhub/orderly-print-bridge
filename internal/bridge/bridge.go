@@ -14,8 +14,8 @@
 //     daemon sends escpos.Job.Recovery: zeros to close the image, the feed and
 //     cut, ESC @. Never the job again. Until that recovery is delivered, every
 //     job for that printer acks retryable `offline` with zero bytes.
-//   - One send at a time per printer, and none until the previous job has had
-//     time to print: at Ariash a job dialled within 5 s of the previous one's
+//   - One send at a time per printer; the next starts only once every byte of
+//     the previous one is acknowledged, and at least MinJobGap later: at Ariash a job dialled within 5 s of the previous one's
 //     end stalled 0.52% of the time (16/3105), ~5x the 0.11% after a longer
 //     gap (usually a receipt right behind its kitchen ticket).
 //   - An artifact whose width is not the printer's widthDots acks
@@ -27,8 +27,9 @@
 //     named none — to the single candidate, or to the one candidate that
 //     answers `GS I`. Never "the first printer found": port 9100 is JetDirect
 //     and the first answer can be an office LaserJet (counsel finding 6).
-//   - Every job is acked within 60 s or acked `failed{timeout}`. The server's
-//     lease reclaim runs at 2 minutes, so a silent daemon is not a stuck job.
+//   - Every job is acked within 100 s (DefaultAckTimeout) or acked
+//     `failed{timeout}`. The server's lease reclaim runs at 2 minutes, so a
+//     silent daemon is not a stuck job.
 //   - A 401 stops the POLLING, and never the process. A revoked device that
 //     keeps polling is noise in the rate limiter; a revoked device that EXITS
 //     is worse — systemd's Restart=always turns it into 260 restarts and 560
@@ -67,8 +68,30 @@ import (
 const (
 	DefaultPollInterval      = 3 * time.Second
 	DefaultHeartbeatInterval = 30 * time.Second // the server throttles at 10 s
-	DefaultAckTimeout        = 60 * time.Second
+	// DefaultAckTimeout is one job's whole budget, claim to ack. It was 60 s;
+	// option B (owner, 2026-12-21) lets a paused printer go 45 s without taking
+	// data before the job is given up, so it is now 100 s — still well inside
+	// the server's 2-minute lease reclaim, which is what must never be crossed
+	// (a reclaimed job is claimed again and prints twice).
+	DefaultAckTimeout = 100 * time.Second
 )
+
+// HoldLimit is how long a job waits, from its claim, for its printer to finish
+// the job before it (whose last bytes may still be draining into a paused
+// printer). Past it the job acks retryable `offline` with zero bytes and the
+// server re-queues it, rather than sitting on a lease.
+const HoldLimit = 40 * time.Second
+
+// MinJobGap is the least time between the end of one job on a printer (every
+// byte acknowledged) and the start of the next. At Ariash a job dialled within
+// 5 s of the previous one's end stalled ~5x as often (16/3105 against 6/5448).
+const MinJobGap = 2500 * time.Millisecond
+
+// DetachAfter is how long Tick waits for a job's outcome before it goes back
+// to polling and lets the printer's goroutine ack it later. Normal jobs finish
+// well inside it; a printer that is paused or stalled must not stop the other
+// printers on the box. A var for the tests.
+var DetachAfter = 5 * time.Second
 
 // SetupSweepInterval is how often a box with NO printer assigned sweeps during
 // its first SetupWindow. An installer standing at the counter plugs a printer
@@ -97,8 +120,9 @@ const RevokedBackoffJitter = 0.10
 var ErrRevoked = errors.New("bridge: device token rejected — this device has been revoked in Orderly")
 
 // Sender delivers a stream, in parts written in order over one connection,
-// and reports how many bytes arrived (transport.SendParts).
-type Sender func(target string, parts ...[]byte) (int, error)
+// and reports how many bytes arrived (transport.SendContext). It gives up when
+// ctx ends.
+type Sender func(ctx context.Context, target string, parts ...[]byte) (int, error)
 
 // DialRetry is the wait before each extra attempt when a send reaches the
 // printer with ZERO bytes (it refused, timed out, or had no route). Nothing was
@@ -107,16 +131,16 @@ type Sender func(target string, parts ...[]byte) (int, error)
 var DialRetry = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 // DialRetryBudget caps the time spent retrying a zero-byte send for one job.
-// It keeps a dead printer's job well inside the 60 s ack window, so the job is
+// It keeps a dead printer's job well inside the ack window, so the job is
 // acked retryable `offline` and not terminal `timeout`.
 const DialRetryBudget = 20 * time.Second
 
 // PrintRowsPerSecond is a deliberately slow print speed (100 mm/s at 8 dots per
-// mm) used to estimate when a printer has finished the job it was sent: the
-// next send to that printer waits for it. Typical heads are 2x faster.
+// mm) used to estimate how long a long job takes to print once the printer has
+// it; the next send waits for the longer of that and MinJobGap.
 const PrintRowsPerSecond = 800
 
-// printSettle is added to every estimate: the cut and the head's own pause.
+// printSettle is added to the estimate: the cut and the head's own pause.
 const printSettle = 500 * time.Millisecond
 
 // printerLine is the per-printer state: a one-slot lock so two sends never
@@ -182,6 +206,8 @@ type Bridge struct {
 
 	linesMu sync.Mutex
 	lines   map[string]*printerLine
+	// inflight counts jobs whose printer goroutine has not acked yet.
+	inflight sync.WaitGroup
 }
 
 // New builds a Bridge for an enrolled config with production defaults.
@@ -193,7 +219,7 @@ func New(cfg *config.Config) *Bridge {
 	b := &Bridge{
 		Client:            api.New(cfg.ServerURL, cfg.Token),
 		Cfg:               cfg,
-		Send:              transport.SendParts,
+		Send:              transport.SendContext,
 		Probe:             transport.Query,
 		PollInterval:      DefaultPollInterval,
 		HeartbeatInterval: DefaultHeartbeatInterval,
@@ -221,7 +247,7 @@ func (b *Bridge) now() time.Time {
 
 func (b *Bridge) defaults() {
 	if b.Send == nil {
-		b.Send = transport.SendParts
+		b.Send = transport.SendContext
 	}
 	if b.Probe == nil {
 		b.Probe = transport.Query
@@ -634,30 +660,62 @@ func (b *Bridge) handle(ctx context.Context, job *api.Job) error {
 		return b.ack(ctx, job, api.Failed("", api.FailNoPrinter, reason, 0, false))
 	}
 
-	// One 60 s budget for artifact + raster + write, so a wedged printer can
+	// One budget for artifact + raster + wait + write, so a wedged printer can
 	// never hold a claim past the server's lease.
 	jobCtx, cancel := context.WithTimeout(ctx, b.AckTimeout)
-	defer cancel()
+	claimed := b.now()
 
 	done := make(chan jobOutcome, 1)
-	go func() { done <- b.execute(jobCtx, job, *printer) }()
+	go func() { done <- b.execute(jobCtx, job, *printer, claimed) }()
 
-	select {
-	case out := <-done:
-		return b.report(ctx, job, *printer, out)
-	case <-jobCtx.Done():
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// The ack happens on this goroutine, which may outlive Tick: a printer that
+	// is paused or stalled must not hold up the other printers on the box.
+	finished := make(chan error, 1)
+	b.inflight.Add(1)
+	go func() {
+		defer b.inflight.Done()
+		defer cancel()
+		var err error
+		select {
+		case out := <-done:
+			err = b.report(ctx, job, *printer, out)
+		case <-jobCtx.Done():
+			if ctx.Err() != nil {
+				err = ctx.Err()
+				break
+			}
+			// Bytes written is unknown, so this is terminal, not retryable —
+			// the honest reading of "we do not know whether paper moved".
+			b.logf("job %s (%s): did not finish within %s; acking failed{timeout}", job.ID, job.Kind, b.AckTimeout)
+			err = b.ack(ctx, job, api.Failed(printer.ID, api.FailTimeout,
+				fmt.Sprintf("no result within the %s ack window; bytes written unknown", b.AckTimeout), 0, false))
 		}
-		// Bytes written is unknown, so this is terminal, not retryable —
-		// the honest reading of "we do not know whether paper moved".
-		b.logf("job %s (%s): did not finish within %s; acking failed{timeout}", job.ID, job.Kind, b.AckTimeout)
-		return b.ack(ctx, job, api.Failed(printer.ID, api.FailTimeout,
-			fmt.Sprintf("no result within the %s ack window; bytes written unknown", b.AckTimeout), 0, false))
+		finished <- err
+	}()
+
+	t := time.NewTimer(DetachAfter)
+	defer t.Stop()
+	select {
+	case err := <-finished:
+		return err
+	case <-t.C:
+		b.logf("job %s (%s): %s is still taking it after %s; polling goes on, it is acked when it ends",
+			job.ID, job.Kind, printer.Name, DetachAfter)
+		go func() {
+			if err := <-finished; err != nil && ctx.Err() == nil {
+				b.logf("job %s (%s): late ack failed: %v", job.ID, job.Kind, err)
+			}
+		}()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-func (b *Bridge) execute(ctx context.Context, job *api.Job, printer api.Printer) jobOutcome {
+// WaitForPrinters blocks until every job handed to a printer has been acked.
+func (b *Bridge) WaitForPrinters() { b.inflight.Wait() }
+
+func (b *Bridge) execute(ctx context.Context, job *api.Job, printer api.Printer, claimed time.Time) jobOutcome {
 	artifact, err := b.Client.Artifact(ctx, job.ID)
 	if err != nil {
 		switch {
@@ -736,7 +794,7 @@ func (b *Bridge) execute(ctx context.Context, job *api.Job, printer api.Printer)
 		return jobOutcome{reason: api.FailRenderFailed, detail: err.Error(), err: err}
 	}
 
-	return b.deliver(ctx, printer, enc)
+	return b.deliver(ctx, printer, enc, claimed)
 }
 
 // lineKey names a printer for the per-printer state: two roles (receipt and
@@ -777,23 +835,41 @@ func (b *Bridge) tryLine(target string) (func(), bool) {
 
 // deliver sends one encoded job, owning the printer's slot for the whole time:
 // first any recovery the printer is owed, then the image, then the trailer.
-func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.Job) jobOutcome {
+func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.Job, claimed time.Time) jobOutcome {
 	target := printer.Target()
 	l := b.line(target)
+	// Wait for the job before this one to be wholly off our socket (a paused
+	// printer is still taking it). Past HoldLimit, hand the job back.
+	hold := time.NewTimer(HoldLimit - b.now().Sub(claimed))
 	select {
 	case l.slot <- struct{}{}:
+		hold.Stop()
+	case <-hold.C:
+		detail := fmt.Sprintf("held back %s: %s was still taking the previous job; nothing of this one was sent", HoldLimit, printer.Name)
+		return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true, detail: detail, err: errors.New(detail)}
 	case <-ctx.Done():
+		hold.Stop()
 		return jobOutcome{noAck: true, err: fmt.Errorf("printer %s stayed busy with an earlier send: %w", printer.Name, ctx.Err())}
 	}
 	defer func() { <-l.slot }()
 	start := b.now()
+
+	// The transport gives up before the job's watchdog, so a stall is acked
+	// as failed{partial} with the acknowledged count, not as an unknown.
+	sendCtx := ctx
+	if dl, ok := ctx.Deadline(); ok {
+		margin := min(5*time.Second, b.AckTimeout/10)
+		var cancel context.CancelFunc
+		sendCtx, cancel = context.WithDeadline(ctx, dl.Add(-margin))
+		defer cancel()
+	}
 
 	if err := b.settle(ctx, l); err != nil {
 		return jobOutcome{noAck: true, err: err}
 	}
 
 	if l.recovery != nil {
-		n, err := b.sendRetrying(ctx, start, l, target, l.recovery)
+		n, err := b.sendRetrying(sendCtx, start, l, target, l.recovery)
 		if err != nil {
 			// What the printer acknowledged is done; only the rest stays owed
 			// (resending from byte 0 could replay real header bytes after the
@@ -810,13 +886,13 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		b.logf("printer %s: interrupted print closed off (%d byte(s): image completed with blank rows, fed, cut, reset); nothing was reprinted",
 			printer.Name, n)
 		l.recovery = nil
-		l.busyUntil = b.now().Add(printSettle)
+		l.busyUntil = b.now().Add(MinJobGap)
 		if err := b.settle(ctx, l); err != nil {
 			return jobOutcome{noAck: true, err: err}
 		}
 	}
 
-	n, err := b.sendRetrying(ctx, start, l, target, enc.Image, enc.Trailer)
+	n, err := b.sendRetrying(sendCtx, start, l, target, enc.Image, enc.Trailer)
 	if err != nil {
 		if n > 0 {
 			// TERMINAL. Paper moved; a retry prints a second copy. The server
@@ -838,7 +914,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true,
 			detail: truncate(err.Error()), err: err}
 	}
-	l.busyUntil = b.now().Add(printSettle + time.Duration(enc.Rows)*time.Second/PrintRowsPerSecond)
+	l.busyUntil = b.now().Add(max(MinJobGap, printSettle+time.Duration(enc.Rows)*time.Second/PrintRowsPerSecond))
 	return jobOutcome{printed: true, bytes: n}
 }
 
@@ -858,7 +934,7 @@ func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLi
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		n, err := b.Send(target, parts...)
+		n, err := b.Send(ctx, target, parts...)
 		if err == nil || n > 0 {
 			l.down = false
 			return n, err
