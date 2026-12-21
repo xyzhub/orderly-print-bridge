@@ -101,3 +101,21 @@ func TestRoundTripPreservesPattern(t *testing.T) {
 		}
 	}
 }
+
+// A stall inside init/align still gets the zero reserve: a printer behind the
+// confirmed count may be inside a band.
+func TestRecoveryAlwaysCarriesTheZeroReserve(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 64, 20))
+	j, err := EncodeJob(img, Options{Width: 64, Threshold: 128, BandHeight: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve := 8 + 8*8 // header + 8 bytes per row x 8 rows
+	for _, sent := range []int{1, 4, 5 + 3} {
+		r := j.Recovery(sent)
+		tail := append(append(make([]byte, reserve), j.Trailer...), 0x1b, 0x40)
+		if !bytes.HasSuffix(r, tail) {
+			t.Fatalf("sent=%d: recovery must end with %d zeros, the trailer and ESC @; got % x", sent, reserve, r)
+		}
+	}
+}

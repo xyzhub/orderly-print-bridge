@@ -258,7 +258,7 @@ func EncodeJob(src image.Image, opts Options) (*Job, error) {
 //  1. the rest of whatever command `sent` landed inside: the real remaining
 //     bytes of init/align or of a band header (zeros there would rewrite the
 //     band's declared size), then zero bytes for the rest of that band's data;
-//  2. one more full band of zeros. `sent` is what the transport could confirm,
+//  2. one more full band of zeros, always. `sent` is what the transport could confirm,
 //     and a printer that is in fact behind it is still inside a band no larger
 //     than this. Once the raster is closed, extra zeros are NUL, which ESC/POS
 //     ignores; at worst they are a short white gap before the cut;
@@ -286,8 +286,10 @@ func (j *Job) Recovery(sent int) []byte {
 			}
 			break
 		}
-		out = append(out, make([]byte, j.maxBand)...)
 	}
+	// The reserve goes in whatever the offset: even a stall inside init/align
+	// or a band header may have a printer behind it still inside a band.
+	out = append(out, make([]byte, j.maxBand)...)
 	out = append(out, j.Trailer...)
 	return append(out, cmdInit...)
 }

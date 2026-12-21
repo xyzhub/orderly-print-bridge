@@ -41,7 +41,8 @@ const DialTimeout = 8 * time.Second
 var WriteTimeout = 30 * time.Second
 
 // DrainTimeout bounds how long a TCP send waits, after its last write, for the
-// printer to acknowledge every byte. Normal jobs drain in well under a second.
+// printer to acknowledge every byte. Normal jobs drain in well under a second;
+// one that does not (a paused printer) still counts as sent — see sendTCP.
 var DrainTimeout = 15 * time.Second
 
 // Dial opens the TCP connection to a printer. A var so a test can put a fake
@@ -66,12 +67,12 @@ func Send(target string, data []byte) (int, error) {
 // image and its feed+cut trailer as two): one connection or open, one write per
 // part, each with its own WriteTimeout. The count is the total across parts.
 //
-// On tcp:// it also waits, after the last write, until the printer has
-// acknowledged every byte (Linux; see unacked). A write that returns has only
-// handed bytes to this box's kernel; closing and acking `printed` then would
-// report paper that may never move. On a failure the count is lowered to what
-// the printer acknowledged, and the connection is reset rather than closed so
-// the kernel does not keep feeding the dead job's tail into the printer.
+// On tcp:// it also waits, after the last write, up to DrainTimeout for the
+// printer to acknowledge every byte (Linux; see unacked), so the next job is
+// not dialled while this one is still in flight. When a WRITE fails (some of
+// our bytes never left this box) the count is lowered to what the printer
+// acknowledged and the connection is reset rather than closed, so the kernel
+// does not keep feeding the dead job's tail into the printer.
 func SendParts(target string, parts ...[]byte) (int, error) {
 	switch {
 	case strings.HasPrefix(target, "tcp://"):
@@ -135,33 +136,38 @@ func sendTCP(hostPort string, parts [][]byte) (int, error) {
 		return 0, err
 	}
 	sent, err := writeParts(conn, conn.SetWriteDeadline, parts)
-	if err == nil {
-		err = drain(conn, sent)
-	}
 	if err != nil {
-		// Only what the printer acknowledged counts: the rest is discarded by
-		// the reset below and never reaches paper.
+		// Our own bytes are still unsent: only what the printer acknowledged
+		// counts, and the reset below discards the rest so it never trickles
+		// into the printer after we gave up.
 		if q, ok := unacked(conn); ok && q <= sent {
 			sent -= q
 		}
 		abort(conn)
 		return sent, fmt.Errorf("write to printer %s: %w", hostPort, err)
 	}
+	// Every byte is with this box's kernel. Wait for the printer to take them,
+	// but a printer that is merely paused (a paper roll change) is NOT a
+	// failure: the job is whole, so the connection closes normally and the
+	// kernel keeps delivering once the printer reads again — the outcome this
+	// had before the drain existed. Never a reset, never a recovery here.
+	drain(conn)
 	conn.Close()
 	return sent, nil
 }
 
 // drain waits until the printer has acknowledged every byte, or DrainTimeout.
 // Where the kernel cannot say (not Linux, not a TCP socket), it returns at once.
-func drain(conn net.Conn, sent int) error {
+// It reports whether everything was acknowledged.
+func drain(conn net.Conn) bool {
 	deadline := time.Now().Add(DrainTimeout)
 	for {
 		q, ok := unacked(conn)
 		if !ok || q == 0 {
-			return nil
+			return true
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the printer stopped taking data: %d of %d bytes still unacknowledged after %s", q, sent, DrainTimeout)
+			return false
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

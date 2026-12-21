@@ -347,13 +347,18 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   bench-verified on the Ariash heads.*
 - **The image and the feed+cut are two writes**, each with its own 30 s
   deadline, so "stalled in the image" and "the cut never arrived" read
-  differently in `lastError`. On Linux a TCP send then waits until the printer
-  has acknowledged every byte (`SIOCOUTQ`); on failure only acknowledged bytes
-  count, and the socket is reset so the kernel stops feeding the dead job.
+  differently in `lastError`. On Linux a TCP send then waits up to 15 s for the
+  printer to acknowledge every byte (`SIOCOUTQ`). A printer that is only
+  paused (a roll change) with the whole job already queued is not a failure:
+  the connection closes normally and the job finishes after the pause. Only a
+  write that stalls with our bytes unsent counts just the acknowledged bytes
+  and resets the socket, so the kernel stops feeding the dead job.
 - **One send at a time per printer, after the last job had time to print**
   (estimated at 800 rows/s + 0.5 s), and the discovery sweep skips a printer
   that is mid-job. A zero-byte send (refused, no route, dial timeout) is
-  retried in place after 1, 2, 4, 8 s, within 20 s, before acking `offline`.
+  retried in place after 1, 2, 4, 8 s, within 20 s, before acking `offline`;
+  after that the printer is marked down and gets one attempt per job until a
+  send gets through, so a dead kitchen printer cannot starve the receipts.
 - **An artifact whose width ≠ the printer's `widthDots` acks
   `failed{render_failed}` and prints nothing.** It is never resampled.
 - **A welcome slip is never sent blind.** Port 9100 is JetDirect, so the first

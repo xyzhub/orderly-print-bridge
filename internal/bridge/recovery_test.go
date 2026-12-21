@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"io"
 	"net"
@@ -364,4 +365,64 @@ func TestNextJobWaitsForThePreviousToPrint(t *testing.T) {
 	if len(waits) != 1 || waits[0] < 2*time.Second {
 		t.Fatalf("want one settle wait of ~2.5 s (1600 rows at %d rows/s + settle) before job b, got %v", PrintRowsPerSecond, waits)
 	}
+}
+
+// One dead printer must not starve a working one. The loop is one job at a
+// time, so after a dead printer has used its in-place retries once it is marked
+// down and later jobs for it get a single attempt — the receipts on the
+// working printer behind them are not held up by retry waits.
+func TestDeadPrinterDoesNotStarveAWorkingOne(t *testing.T) {
+	fp := newFakePrinter(t)
+	const deadAddr = "192.168.8.7:9100"
+	sends := map[string]int{}
+	var mu sync.Mutex
+	working := transport.Dial
+	transport.Dial = func(hostPort string, to time.Duration) (net.Conn, error) {
+		mu.Lock()
+		sends[hostPort]++
+		mu.Unlock()
+		if hostPort == deadAddr {
+			return nil, errors.New("dial tcp " + deadAddr + ": connect: no route to host")
+		}
+		return working(hostPort, to)
+	}
+
+	srv := apitest.New(t)
+	receipt := tcpPrinter("")
+	kitchen := tcpPrinter("")
+	kitchen.ID, kitchen.Name, kitchen.Address = "prn_kitchen", "Kitchen", deadAddr
+	b := newBridge(t, srv, receipt, kitchen)
+	var waited time.Duration
+	b.Wait = func(ctx context.Context, d time.Duration) error { waited += d; return ctx.Err() }
+
+	png := makePNG(t, 576, 60)
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprint(i)
+		srv.Enqueue(api.Job{ID: "k" + id, Kind: api.KindKitchen, Printer: &kitchen, Dots: 576}, png)
+		srv.Enqueue(api.Job{ID: "r" + id, Kind: api.KindReceipt, Printer: &receipt, Dots: 576}, png)
+	}
+	for i := 0; i < 6; i++ {
+		_ = b.Tick(context.Background())
+	}
+
+	for i := 0; i < 3; i++ {
+		if a := ackFor(t, srv, fmt.Sprint("r", i)); a.Status != api.StatusPrinted {
+			t.Fatalf("receipt r%d on the working printer: want printed, got %+v", i, a)
+		}
+		if a := ackFor(t, srv, fmt.Sprint("k", i)); a.FailureReason != api.FailOffline || !a.Retryable {
+			t.Fatalf("kitchen k%d: want retryable offline, got %+v", i, a)
+		}
+	}
+	// First kitchen job: 1 + len(DialRetry) tries; every later one: exactly 1.
+	if got, want := sends[deadAddr], 1+len(DialRetry)+2; got != want {
+		t.Fatalf("dead printer dialled %d times, want %d (retries only until it is known down)", got, want)
+	}
+	var retries time.Duration
+	for _, d := range DialRetry {
+		retries += d
+	}
+	if waited > retries+5*time.Second {
+		t.Fatalf("the loop waited %s for a dead printer; one round of retries is %s", waited, retries)
+	}
+	_ = fp
 }

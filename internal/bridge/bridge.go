@@ -126,6 +126,12 @@ type printerLine struct {
 	slot      chan struct{}
 	recovery  []byte
 	busyUntil time.Time
+	// down is set when a send reached the printer with zero bytes even after
+	// the in-place retries, and cleared by any send that gets bytes through.
+	// While it is set a job gets ONE attempt, as before the retries existed:
+	// the loop is one job at a time, so retrying for a dead kitchen printer
+	// would starve the receipts of a working one.
+	down bool
 }
 
 // Prober asks a printer target a short question (the `GS I` identity query).
@@ -787,7 +793,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 	}
 
 	if l.recovery != nil {
-		n, err := b.sendRetrying(ctx, start, target, l.recovery)
+		n, err := b.sendRetrying(ctx, start, l, target, l.recovery)
 		if err != nil {
 			// What the printer acknowledged is done; only the rest stays owed
 			// (resending from byte 0 could replay real header bytes after the
@@ -810,7 +816,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		}
 	}
 
-	n, err := b.sendRetrying(ctx, start, target, enc.Image, enc.Trailer)
+	n, err := b.sendRetrying(ctx, start, l, target, enc.Image, enc.Trailer)
 	if err != nil {
 		if n > 0 {
 			// TERMINAL. Paper moved; a retry prints a second copy. The server
@@ -845,18 +851,25 @@ func (b *Bridge) settle(ctx context.Context, l *printerLine) error {
 }
 
 // sendRetrying sends, and retries only a send that reached the printer with
-// ZERO bytes, on DialRetry, inside DialRetryBudget counted from start.
-func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, target string, parts ...[]byte) (int, error) {
+// ZERO bytes, on DialRetry, inside DialRetryBudget counted from start — and
+// not at all while the printer is marked down (printerLine.down).
+func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLine, target string, parts ...[]byte) (int, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		n, err := b.Send(target, parts...)
-		if err == nil || n > 0 || attempt >= len(DialRetry) {
+		if err == nil || n > 0 {
+			l.down = false
+			return n, err
+		}
+		if l.down || attempt >= len(DialRetry) {
+			l.down = true
 			return n, err
 		}
 		wait := DialRetry[attempt]
 		if b.now().Add(wait).Sub(start) > DialRetryBudget {
+			l.down = true
 			return n, err
 		}
 		if werr := b.Wait(ctx, wait); werr != nil {
