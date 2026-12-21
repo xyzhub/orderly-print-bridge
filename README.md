@@ -61,7 +61,7 @@ fetches are published by this repo's `release.yml`.)
 By hand, from the release:
 
 ```bash
-TAG=v1.2.0
+TAG=v1.2.1
 ARCH=amd64                                   # or arm64
 BASE=https://github.com/xyzhub/orderly-print-bridge/releases/download/$TAG
 curl -fsSLO $BASE/orderly-print-bridge-linux-$ARCH
