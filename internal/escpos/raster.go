@@ -139,7 +139,42 @@ func (e *WidthMismatchError) Error() string {
 
 // Encode converts a decoded image into a complete, ready-to-print ESC/POS
 // stream: init, optional center, the banded GS v 0 raster, a feed, and a cut.
+// It is EncodeJob's two parts joined, byte for byte.
 func Encode(src image.Image, opts Options) ([]byte, error) {
+	j, err := EncodeJob(src, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(j.Image)+len(j.Trailer))
+	out = append(out, j.Image...)
+	return append(out, j.Trailer...), nil
+}
+
+// Job is one print split where the daemon writes it: the image (init, align,
+// every raster band) and the small trailer (the feed and the cut). The daemon
+// sends them as two writes so a stall inside the image is told apart from a
+// lost cut, and so it can build the recovery for a write that stopped part way.
+type Job struct {
+	Image   []byte
+	Trailer []byte
+	// Rows is the raster height in dots; the daemon estimates print time from it.
+	Rows int
+	// prefixLen is the init + align bytes ahead of the first band; bands are the
+	// raster commands in order, so Recovery can tell what a byte offset is inside.
+	prefixLen int
+	bands     []band
+	maxBand   int
+}
+
+type band struct {
+	off  int // offset of the 8-byte GS v 0 header in Image
+	data int // raster bytes that follow the header
+}
+
+const rasterHeaderLen = 8
+
+// EncodeJob is Encode, kept in its two parts. See Job.
+func EncodeJob(src image.Image, opts Options) (*Job, error) {
 	if opts.Width <= 0 {
 		return nil, fmt.Errorf("width must be positive, got %d", opts.Width)
 	}
@@ -147,9 +182,9 @@ func Encode(src image.Image, opts Options) ([]byte, error) {
 		// Round up to a byte boundary so 8 px pack cleanly per byte.
 		opts.Width = (opts.Width + 7) / 8 * 8
 	}
-	band := opts.BandHeight
-	if band <= 0 {
-		band = 128
+	bandH := opts.BandHeight
+	if bandH <= 0 {
+		bandH = 128
 	}
 
 	// 1. grayscale + resize to the target width (aspect-preserving).
@@ -181,6 +216,7 @@ func Encode(src image.Image, opts Options) ([]byte, error) {
 	}
 
 	// 3. emit the stream.
+	j := &Job{Rows: dstH}
 	var buf bytes.Buffer
 	buf.Write(cmdInit)
 	if opts.Center {
@@ -188,19 +224,72 @@ func Encode(src image.Image, opts Options) ([]byte, error) {
 	} else {
 		buf.Write(cmdAlignLft)
 	}
+	j.prefixLen = buf.Len()
 
 	bytesPerRow := outW / 8
-	for y0 := 0; y0 < dstH; y0 += band {
-		rows := band
+	for y0 := 0; y0 < dstH; y0 += bandH {
+		rows := bandH
 		if y0+rows > dstH {
 			rows = dstH - y0
 		}
+		bd := band{off: buf.Len(), data: bytesPerRow * rows}
+		j.bands = append(j.bands, bd)
+		if l := rasterHeaderLen + bd.data; l > j.maxBand {
+			j.maxBand = l
+		}
 		writeRasterCommand(&buf, mono, outW, bytesPerRow, y0, rows)
 	}
+	j.Image = buf.Bytes()
 
-	buf.Write(cmdFeed)
-	buf.Write(cutCommand(opts))
-	return buf.Bytes(), nil
+	j.Trailer = append(append([]byte{}, cmdFeed...), cutCommand(opts)...)
+	return j, nil
+}
+
+// Recovery returns the bytes that bring a printer back to a clean state after
+// a write of this job stopped once `sent` bytes had reached it. It NEVER
+// contains any of the job's content: a reprint could be a second invoice.
+//
+// Why it exists: a GS v 0 command declares its size up front, so a printer
+// that received only part of a band keeps reading image bytes on the next
+// connection. Without this, it swallows the start of the next job and both
+// come out on one strip with no cut between them (Ariash, December 2026).
+//
+// The bytes are, in order:
+//  1. the rest of whatever command `sent` landed inside: the real remaining
+//     bytes of init/align or of a band header (zeros there would rewrite the
+//     band's declared size), then zero bytes for the rest of that band's data;
+//  2. one more full band of zeros. `sent` is what the transport could confirm,
+//     and a printer that is in fact behind it is still inside a band no larger
+//     than this. Once the raster is closed, extra zeros are NUL, which ESC/POS
+//     ignores; at worst they are a short white gap before the cut;
+//  3. the job's own feed and cut (so the printer's cut mode is respected);
+//  4. ESC @, so the next job starts from a reset printer.
+func (j *Job) Recovery(sent int) []byte {
+	var out []byte
+	if sent < 0 {
+		sent = 0
+	}
+	if sent < j.prefixLen {
+		out = append(out, j.Image[sent:j.prefixLen]...)
+	} else {
+		for _, b := range j.bands {
+			hdrEnd := b.off + rasterHeaderLen
+			end := hdrEnd + b.data
+			if sent >= end || sent < b.off {
+				continue
+			}
+			if sent < hdrEnd {
+				out = append(out, j.Image[sent:hdrEnd]...)
+				out = append(out, make([]byte, b.data)...)
+			} else {
+				out = append(out, make([]byte, end-sent)...)
+			}
+			break
+		}
+		out = append(out, make([]byte, j.maxBand)...)
+	}
+	out = append(out, j.Trailer...)
+	return append(out, cmdInit...)
 }
 
 // cutCommand picks the trailer. Order matters: an explicit CutMode from the

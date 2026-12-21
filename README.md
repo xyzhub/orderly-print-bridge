@@ -336,6 +336,24 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   byte count; a stall mid-receipt acks `failed{partial}` and is never
   re-queued. Retrying after a partial write is how one order becomes two legal
   invoices. Only a zero-byte failure is retryable.
+- **A partial write is closed off before anything else prints, and never
+  reprinted.** A `GS v 0` band declares its size, so a printer cut off mid-band
+  eats the next job's start as image data: a receipt and a kitchen ticket on
+  one strip, no cut between them (Ariash, December 2026). The daemon remembers
+  the printer and, before its next job, sends the recovery: zeros to the end of
+  the open band plus one band in reserve (NUL once the band closes), the
+  printer's own feed and cut, then `ESC @`. Until that recovery is delivered,
+  jobs for that printer ack retryable `offline` with zero bytes. *Not yet
+  bench-verified on the Ariash heads.*
+- **The image and the feed+cut are two writes**, each with its own 30 s
+  deadline, so "stalled in the image" and "the cut never arrived" read
+  differently in `lastError`. On Linux a TCP send then waits until the printer
+  has acknowledged every byte (`SIOCOUTQ`); on failure only acknowledged bytes
+  count, and the socket is reset so the kernel stops feeding the dead job.
+- **One send at a time per printer, after the last job had time to print**
+  (estimated at 800 rows/s + 0.5 s), and the discovery sweep skips a printer
+  that is mid-job. A zero-byte send (refused, no route, dial timeout) is
+  retried in place after 1, 2, 4, 8 s, within 20 s, before acking `offline`.
 - **An artifact whose width ≠ the printer's `widthDots` acks
   `failed{render_failed}` and prints nothing.** It is never resampled.
 - **A welcome slip is never sent blind.** Port 9100 is JetDirect, so the first
