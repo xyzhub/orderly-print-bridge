@@ -357,10 +357,14 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
 - **Every byte taken is not printed.** On `tcp://`, after the cut the send
   asks `GS r 1` (paper sensor status) on the same connection and waits up to
   4 s for the answer, which the printer gives only once it has worked through
-  the cut. Without an answer (not supported, or the connection drops), the
-  next job waits out a pause of the print at 400 rows/s, at least 6 s, counted
-  from the last byte taken. Each job logs which way it went. `usb:` and
-  `file:` targets keep the estimate below. *Not yet bench-verified on the
+  the cut (bytes that cannot be that answer, such as automatic status back,
+  are skipped). An answer never shortens the wait below the job's length at
+  400 rows/s plus 0.5 s. Without an answer (not supported, or the connection
+  drops), the next job waits out a pause of the print at 400 rows/s, at least
+  6 s, counted from the last byte taken. After 2 unanswered requests in a row
+  the printer is not asked again except on every 20th job or after 10
+  minutes; its jobs take the pause. Each job logs which way it went. `usb:`
+  and `file:` targets keep the estimate below. *Not yet bench-verified on the
   Ariash heads: whether they answer `GS r 1` only after the cut is what the
   logged answer time shows.*
 - **One job at a time per printer, at least 2.5 s apart.** The next job waits
@@ -373,7 +377,7 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   to its printer's goroutine (which acks it) and the other printers keep
   printing. The discovery sweep skips a printer that is mid-job.
 - **A zero-byte send** (refused, no route, dial timeout) is retried in place
-  after 1, 2, 4, 8 s, within 20 s, before acking `offline`; after that the
+  after 1, 2, 4, 8 s, within 20 s counted from the end of that wait, before acking `offline`; after that the
   printer is marked down and gets one attempt per job until a send gets
   through, so a dead kitchen printer cannot starve the receipts.
 - **An artifact whose width ≠ the printer's `widthDots` acks

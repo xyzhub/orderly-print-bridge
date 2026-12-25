@@ -279,30 +279,49 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 	return out, nil
 }
 
-// awaitDone sends DoneQuery and waits up to wait (or until ctx ends) for the
-// first byte of an answer. Its value is not inspected: any answer means the
-// printer has processed everything before the query.
-func awaitDone(ctx context.Context, conn net.Conn, wait time.Duration) (Done, time.Duration) {
-	start := time.Now()
-	// Drop anything the printer sent unasked (an automatic status back, say)
-	// so it is not read as the answer. A 1 ms deadline: one already in the
-	// past would refuse the read without looking at what is buffered.
+// isAnswer says whether b can be the answer to GS r 1: bits 4 and 7 are fixed
+// at 0 in it. A byte with bit 4 set is not (an automatic status back block
+// starts with one).
+func isAnswer(b byte) bool { return b&0x90 == 0 }
+
+// isASBHeader matches the first byte of a 4-byte automatic status back block
+// (bits 0, 1 and 7 at 0, bit 4 at 1). Its 3 following bytes have bits 4 and 7
+// at 0 too, so they are skipped rather than taken for the answer.
+func isASBHeader(b byte) bool { return b&0x93 == 0x10 }
+
+// drainInput reads and drops whatever the printer has sent, for up to d. It
+// runs before the request (so a stale byte is not taken for the answer) and
+// before closing (unread bytes at close make the kernel send a reset).
+func drainInput(conn net.Conn, d time.Duration) error {
 	junk := make([]byte, 64)
 	for {
-		if err := conn.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
-			return DoneClosed, time.Since(start)
+		// d > 0: a deadline already in the past refuses the read without
+		// looking at what is buffered.
+		if err := conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+			return err
 		}
 		n, err := conn.Read(junk)
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
-				break
+				return nil
 			}
-			return DoneClosed, time.Since(start)
+			return err
 		}
 		if n == 0 {
-			break
+			return nil
 		}
+	}
+}
+
+// awaitDone sends DoneQuery and waits up to wait (or until ctx ends) for a
+// byte that can be its answer (isAnswer; automatic status back blocks are
+// skipped). Its paper bits are not inspected: any answer means the printer has
+// processed everything before the query.
+func awaitDone(ctx context.Context, conn net.Conn, wait time.Duration) (Done, time.Duration) {
+	start := time.Now()
+	if err := drainInput(conn, time.Millisecond); err != nil {
+		return DoneClosed, time.Since(start)
 	}
 	if err := conn.SetWriteDeadline(time.Now().Add(doneWriteTimeout)); err != nil {
 		return DoneClosed, time.Since(start)
@@ -321,20 +340,37 @@ func awaitDone(ctx context.Context, conn net.Conn, wait time.Duration) (Done, ti
 	// set, so the deadline cannot overwrite the cancellation).
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
 	defer stop()
-	reply := make([]byte, 1)
-	n, err := conn.Read(reply)
-	switch {
-	case n > 0:
-		return DoneConfirmed, time.Since(start)
-	case err == nil:
-		return DoneNoReply, time.Since(start)
+	buf := make([]byte, 16)
+	skip := 0
+	for {
+		n, err := conn.Read(buf)
+		for _, c := range buf[:n] {
+			switch {
+			case skip > 0:
+				skip--
+			case isAnswer(c):
+				waited := time.Since(start)
+				stop()
+				_ = drainInput(conn, doneDrain)
+				return DoneConfirmed, waited
+			case isASBHeader(c):
+				skip = 3
+			}
+		}
+		if err == nil {
+			continue
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return DoneNoReply, time.Since(start)
+		}
+		return DoneClosed, time.Since(start)
 	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return DoneNoReply, time.Since(start)
-	}
-	return DoneClosed, time.Since(start)
 }
+
+// doneDrain is how long to read off whatever follows the answer before
+// closing.
+const doneDrain = 50 * time.Millisecond
 
 // abort closes with a reset (SO_LINGER 0) so bytes still queued on this box
 // are dropped instead of trickling into the printer after we gave up.

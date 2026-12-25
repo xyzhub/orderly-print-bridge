@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"path/filepath"
 	"testing"
@@ -116,5 +117,119 @@ func TestNoStatusRequestWithoutAWaitOrOffTCP(t *testing.T) {
 	s, err := SendConfirmed(context.Background(), "file://"+path, time.Second, []byte("ticket"))
 	if err != nil || s.Done != DoneUnchecked || s.Bytes != 6 {
 		t.Fatalf("file target: want unchecked, 6 bytes; got %+v, %v", s, err)
+	}
+}
+
+// scriptedPrinter reads one connection; when the stream ends in DoneQuery it
+// writes now at once and later after delay. It reports the error its final
+// read ended with (io.EOF for a clean close, a reset otherwise).
+func scriptedPrinter(t *testing.T, now, later []byte, delay time.Duration) (addr string, end <-chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	ch := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			ch <- err
+			return
+		}
+		defer c.Close()
+		var stream []byte
+		buf := make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			stream = append(stream, buf[:n]...)
+			if err != nil {
+				ch <- err
+				return
+			}
+			if bytes.HasSuffix(stream, DoneQuery) {
+				if len(now) > 0 {
+					_, _ = c.Write(now)
+				}
+				if len(later) > 0 {
+					time.Sleep(delay)
+					_, _ = c.Write(later)
+				}
+			}
+		}
+	}()
+	return ln.Addr().String(), ch
+}
+
+// Bytes that cannot be the GS r 1 answer — a stray byte with bit 7 set, and a
+// whole automatic status back block (whose last three bytes look like
+// answers) — are skipped; the answer that follows is the one taken.
+func TestStatusBackBytesAreNotTakenForTheAnswer(t *testing.T) {
+	asb := []byte{0x80, 0x14, 0x00, 0x00, 0x0f}
+	addr, _ := scriptedPrinter(t, asb, []byte{0x00}, 250*time.Millisecond)
+	s, err := SendConfirmed(context.Background(), "tcp://"+addr, 3*time.Second, []byte("ticket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Done != DoneConfirmed || s.Waited < 250*time.Millisecond {
+		t.Fatalf("want confirmed by the late answer (>= 250 ms), got %v after %s", s.Done, s.Waited)
+	}
+	// Only status-back bytes, no answer: that is no reply.
+	addr, _ = scriptedPrinter(t, []byte{0x14, 0x00, 0x00, 0x0f, 0x90}, nil, 0)
+	if s, _ := SendConfirmed(context.Background(), "tcp://"+addr, 300*time.Millisecond, []byte("ticket")); s.Done != DoneNoReply {
+		t.Fatalf("status-back bytes alone must not confirm; got %v", s.Done)
+	}
+}
+
+// Bytes the printer sends just after the answer are read off before closing,
+// so they do not land on a closed socket and draw a reset. The fake answers,
+// then sends a status byte 15 ms and another 45 ms later: the second write
+// fails if the bridge had already closed (the first one drew a reset).
+func TestCloseAfterTheAnswerIsNotAReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	result := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			result <- err
+			return
+		}
+		defer c.Close()
+		var stream []byte
+		buf := make([]byte, 4096)
+		for !bytes.HasSuffix(stream, DoneQuery) {
+			n, err := c.Read(buf)
+			stream = append(stream, buf[:n]...)
+			if err != nil {
+				result <- err
+				return
+			}
+		}
+		_, _ = c.Write([]byte{0x00})
+		time.Sleep(15 * time.Millisecond)
+		_, _ = c.Write([]byte{0x00})
+		time.Sleep(30 * time.Millisecond)
+		if _, err := c.Write([]byte{0x00}); err != nil {
+			result <- err
+			return
+		}
+		_, err = c.Read(buf)
+		result <- err
+	}()
+	s, err := SendConfirmed(context.Background(), "tcp://"+ln.Addr().String(), 3*time.Second, []byte("ticket"))
+	if err != nil || s.Done != DoneConfirmed {
+		t.Fatalf("want confirmed, got %+v, %v", s, err)
+	}
+	select {
+	case e := <-result:
+		if e != io.EOF {
+			t.Fatalf("the printer saw %v; want its late bytes read and a clean close (EOF)", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the printer never saw the connection close")
 	}
 }

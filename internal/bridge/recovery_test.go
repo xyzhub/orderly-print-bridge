@@ -382,9 +382,9 @@ func TestZeroByteSendIsRetriedInPlace(t *testing.T) {
 }
 
 // The next job to a printer waits for the last one to be off the head. This
-// fake answers the status request, so the print is confirmed inside the send
-// and the wait before the next job is MinJobGap alone, however long the job:
-// no estimate is added on top of a confirmation.
+// fake answers the status request at once, which never makes the wait shorter
+// than the job's length at DoneRowsPerSecond: 0.5 s + 1600 rows at 400 rows/s,
+// then MinJobGap.
 func TestNextJobWaitsForThePreviousToPrint(t *testing.T) {
 	newFakePrinter(t)
 	srv := apitest.New(t)
@@ -396,8 +396,9 @@ func TestNextJobWaitsForThePreviousToPrint(t *testing.T) {
 	srv.Enqueue(api.Job{ID: "b", Kind: api.KindReceipt, Printer: &printer, Dots: 576}, makePNG(t, 576, 60))
 	_ = b.Tick(context.Background())
 	_ = b.Tick(context.Background())
-	if len(waits) != 1 || waits[0] < MinJobGap-500*time.Millisecond || waits[0] > MinJobGap {
-		t.Fatalf("want one wait of MinJobGap (%s) after the confirmed print before job b, got %v", MinJobGap, waits)
+	want := printSettle + 1600*time.Second/DoneRowsPerSecond + MinJobGap // 7 s
+	if len(waits) != 1 || waits[0] < want-500*time.Millisecond || waits[0] > want {
+		t.Fatalf("want one wait of ~%s after the confirmed print before job b, got %v", want, waits)
 	}
 }
 
@@ -455,7 +456,10 @@ func TestDeadPrinterDoesNotStarveAWorkingOne(t *testing.T) {
 	for _, d := range DialRetry {
 		retries += d
 	}
-	if waited > retries+5*time.Second {
+	// Plus the settles between the working printer's three receipts: each
+	// is 0.5 s + 60 rows at 400 rows/s, then MinJobGap.
+	settles := 3 * (printSettle + 60*time.Second/DoneRowsPerSecond + MinJobGap)
+	if waited > retries+settles {
 		t.Fatalf("the loop waited %s for a dead printer; one round of retries is %s", waited, retries)
 	}
 	_ = fp

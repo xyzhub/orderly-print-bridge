@@ -236,7 +236,8 @@ func TestMinimumGapBetweenJobsOnOnePrinter(t *testing.T) {
 	srv.Enqueue(api.Job{ID: "b", Kind: api.KindReceipt, Printer: &printer, Dots: 576}, makePNG(t, 576, 60))
 	_ = b.Tick(context.Background())
 	_ = b.Tick(context.Background())
-	if len(waits) != 1 || waits[0] < 2*time.Second || waits[0] > 3*time.Second {
-		t.Fatalf("want one wait of 2-3 s before job b, got %v", waits)
+	most := printSettle + 60*time.Second/DoneRowsPerSecond + MinJobGap // answered at once: 3.15 s
+	if len(waits) != 1 || waits[0] < MinJobGap || waits[0] > most {
+		t.Fatalf("want one wait of %s-%s before job b, got %v", MinJobGap, most, waits)
 	}
 }
