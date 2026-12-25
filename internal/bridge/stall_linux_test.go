@@ -76,10 +76,14 @@ func newTCPPrinterFake(t *testing.T, stallAt int) *tcpPrinterFake {
 					got += n
 					f.mu.Lock()
 					f.streams[idx] = append(f.streams[idx], want[:n]...)
+					answer := bytes.HasSuffix(f.streams[idx], transport.DoneQuery)
 					f.mu.Unlock()
 					if err != nil {
 						close(doneCh)
 						return
+					}
+					if answer { // GS r 1: "printed, paper present"
+						_, _ = c.Write([]byte{0x00})
 					}
 				}
 				<-f.release // stopped: hold the connection, read nothing more
@@ -179,8 +183,8 @@ func TestJobStuckInTheKernelIsClosedOffNotAckedPrinted(t *testing.T) {
 	}
 	// The close-off is its own connection, wholly taken before the kitchen
 	// ticket's connection (and its ESC @) is opened.
-	assertStream(t, fp.stream(1), recovery)
-	assertStream(t, fp.stream(2), s2)
+	assertStream(t, fp.stream(1), cat(recovery, gsR1))
+	assertStream(t, fp.stream(2), cat(s2, gsR1))
 	if k := ackFor(t, srv, "kitchen"); k.Status != api.StatusPrinted {
 		t.Fatalf("kitchen: want printed behind the close-off, got %+v", k)
 	}

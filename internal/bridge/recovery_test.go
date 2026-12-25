@@ -81,6 +81,7 @@ func (p *fakePrinter) dial(string, time.Duration) (net.Conn, error) {
 			r = io.LimitReader(printer, int64(stall))
 		}
 		buf := make([]byte, 512)
+		var tail []byte
 		for {
 			n, err := r.Read(buf)
 			p.mu.Lock()
@@ -88,6 +89,22 @@ func (p *fakePrinter) dial(string, time.Duration) (net.Conn, error) {
 			p.mu.Unlock()
 			if err != nil {
 				break
+			}
+			// Answer GS r 1 the way a printer does once it has printed. From
+			// a goroutine: the pipe is unbuffered, and should raster data
+			// happen to end a read in these three bytes the daemon is still
+			// writing, not reading (it drops that stray byte before asking).
+			tail = append(tail, buf[:n]...)
+			if len(tail) > len(transport.DoneQuery) {
+				tail = tail[len(tail)-len(transport.DoneQuery):]
+			}
+			if bytes.Equal(tail, transport.DoneQuery) {
+				p.wg.Add(1)
+				go func() {
+					defer p.wg.Done()
+					_ = printer.SetWriteDeadline(time.Now().Add(time.Second))
+					_, _ = printer.Write([]byte{0x00})
+				}()
 			}
 		}
 		close(done)
@@ -129,6 +146,8 @@ const (
 )
 
 var (
+	// gsR1 is the status request sent after every send that arrived whole.
+	gsR1    = []byte{0x1d, 0x72, 0x01}
 	escInit = []byte{0x1b, 0x40}
 	feed4   = []byte{0x0a, 0x0a, 0x0a, 0x0a}
 )
@@ -231,7 +250,7 @@ func TestPartialWriteIsClosedOffBeforeTheNextJob(t *testing.T) {
 			}
 
 			recovery := cat(zeros(gBandLen-8-1000), zeros(gBandLen), trailerFor(mode), escInit)
-			assertStream(t, fp.bytes(), cat(s1[:stall], recovery, s2))
+			assertStream(t, fp.bytes(), cat(s1[:stall], recovery, gsR1, s2, gsR1))
 			assertPartial(t, srv, "receipt", stall)
 			if got := ackFor(t, srv, "kitchen"); got.Status != api.StatusPrinted || got.BytesWritten != len(s2) {
 				t.Fatalf("kitchen: want printed %d bytes (recovery bytes are not the job's), got %+v", len(s2), got)
@@ -266,7 +285,7 @@ func TestPartialWriteInsideABandHeaderCompletesTheHeader(t *testing.T) {
 	_ = b.Tick(context.Background())
 
 	recovery := cat(s1[stall:hdr+8], zeros(gRowB*128), zeros(gBandLen), trailerFor(""), escInit)
-	assertStream(t, fp.bytes(), cat(s1[:stall], recovery, s2))
+	assertStream(t, fp.bytes(), cat(s1[:stall], recovery, gsR1, s2, gsR1))
 	assertPartial(t, srv, "receipt", stall)
 }
 
@@ -291,7 +310,7 @@ func TestLostCutIsReportedAndRecoveredSeparately(t *testing.T) {
 	_ = b.Tick(context.Background())
 
 	recovery := cat(zeros(gBandLen), trailerFor(escpos.CutFull), escInit)
-	assertStream(t, fp.bytes(), cat(s1[:image], recovery, s2))
+	assertStream(t, fp.bytes(), cat(s1[:image], recovery, gsR1, s2, gsR1))
 	assertPartial(t, srv, "receipt", image)
 	if d := ackFor(t, srv, "receipt").LastError; !bytes.Contains([]byte(d), []byte("image complete")) {
 		t.Fatalf("the ack must say the image arrived and the cut did not, got %q", d)
@@ -338,7 +357,7 @@ func TestRecoveryThatCannotConnectHoldsTheNextJobBack(t *testing.T) {
 		t.Fatalf("kitchen: want retryable failed{offline} with 0 bytes, got %+v", k)
 	}
 	recovery := cat(zeros(gRowB*128-500), zeros(gBandLen), trailerFor(""), escInit)
-	assertStream(t, fp.bytes(), cat(s1[:stall], recovery, s3))
+	assertStream(t, fp.bytes(), cat(s1[:stall], recovery, gsR1, s3, gsR1))
 	assertPartial(t, srv, "receipt", stall)
 }
 
@@ -359,10 +378,13 @@ func TestZeroByteSendIsRetriedInPlace(t *testing.T) {
 	if got := ackFor(t, srv, "j"); got.Status != api.StatusPrinted {
 		t.Fatalf("want printed after two refused dials, got %+v", got)
 	}
-	assertStream(t, fp.bytes(), streamFor(t, png, printer))
+	assertStream(t, fp.bytes(), cat(streamFor(t, png, printer), gsR1))
 }
 
-// The next job to a printer waits for the last one to be off the head.
+// The next job to a printer waits for the last one to be off the head. This
+// fake answers the status request, so the print is confirmed inside the send
+// and the wait before the next job is MinJobGap alone, however long the job:
+// no estimate is added on top of a confirmation.
 func TestNextJobWaitsForThePreviousToPrint(t *testing.T) {
 	newFakePrinter(t)
 	srv := apitest.New(t)
@@ -374,8 +396,8 @@ func TestNextJobWaitsForThePreviousToPrint(t *testing.T) {
 	srv.Enqueue(api.Job{ID: "b", Kind: api.KindReceipt, Printer: &printer, Dots: 576}, makePNG(t, 576, 60))
 	_ = b.Tick(context.Background())
 	_ = b.Tick(context.Background())
-	if len(waits) != 1 || waits[0] < 2*time.Second {
-		t.Fatalf("want one settle wait of ~2.5 s (1600 rows at %d rows/s + settle) before job b, got %v", PrintRowsPerSecond, waits)
+	if len(waits) != 1 || waits[0] < MinJobGap-500*time.Millisecond || waits[0] > MinJobGap {
+		t.Fatalf("want one wait of MinJobGap (%s) after the confirmed print before job b, got %v", MinJobGap, waits)
 	}
 }
 

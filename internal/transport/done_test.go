@@ -1,0 +1,120 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// statusPrinter is a network printer on 127.0.0.1 that reads a whole
+// connection and, when the stream so far ends in DoneQuery, answers it (after
+// delay), says nothing, or resets the connection, as reply says.
+func statusPrinter(t *testing.T, reply string, delay time.Duration) (addr string, got <-chan []byte) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	ch := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var stream []byte
+		buf := make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			stream = append(stream, buf[:n]...)
+			if err != nil {
+				break
+			}
+			if !bytes.HasSuffix(stream, DoneQuery) {
+				continue
+			}
+			switch reply {
+			case "answer":
+				time.Sleep(delay)
+				_, _ = c.Write([]byte{0x00})
+			case "reset":
+				_ = c.(*net.TCPConn).SetLinger(0)
+				ch <- stream
+				c.Close()
+				return
+			}
+		}
+		ch <- stream
+	}()
+	return ln.Addr().String(), ch
+}
+
+func TestSendConfirmedWaitsForTheStatusAnswer(t *testing.T) {
+	addr, got := statusPrinter(t, "answer", 150*time.Millisecond)
+	job := bytes.Repeat([]byte{0x55}, 20000)
+	s, err := SendConfirmed(context.Background(), "tcp://"+addr, 5*time.Second, job[:15000], job[15000:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Bytes != len(job) {
+		t.Fatalf("Bytes = %d; the status request must not be counted as the job's (want %d)", s.Bytes, len(job))
+	}
+	if s.Done != DoneConfirmed || s.Waited < 150*time.Millisecond || s.Waited > 2*time.Second {
+		t.Fatalf("want confirmed after ~150 ms, got %v after %s", s.Done, s.Waited)
+	}
+	if stream := <-got; !bytes.Equal(stream, append(job, DoneQuery...)) {
+		t.Fatalf("the printer should get the job then GS r 1 (%d bytes), got %d", len(job)+3, len(stream))
+	}
+}
+
+func TestSendConfirmedWithoutAnAnswerIsDeliveredNotFailed(t *testing.T) {
+	addr, _ := statusPrinter(t, "silent", 0)
+	s, err := SendConfirmed(context.Background(), "tcp://"+addr, 300*time.Millisecond, []byte("ticket"))
+	if err != nil || s.Bytes != 6 {
+		t.Fatalf("a job the printer acknowledged is delivered with or without an answer; got %+v, %v", s, err)
+	}
+	if s.Done != DoneNoReply || s.Waited < 300*time.Millisecond {
+		t.Fatalf("want no reply after the whole 300 ms wait, got %v after %s", s.Done, s.Waited)
+	}
+}
+
+func TestSendConfirmedResetAfterTheJobIsDelivered(t *testing.T) {
+	addr, _ := statusPrinter(t, "reset", 0)
+	s, err := SendConfirmed(context.Background(), "tcp://"+addr, 5*time.Second, []byte("ticket"))
+	if err != nil || s.Bytes != 6 {
+		t.Fatalf("a reset after every byte was acknowledged is not a partial; got %+v, %v", s, err)
+	}
+	if s.Done != DoneClosed || s.Waited > 2*time.Second {
+		t.Fatalf("want connection closed at once, got %v after %s", s.Done, s.Waited)
+	}
+}
+
+func TestSendConfirmedStopsWaitingWhenTheJobIsCancelled(t *testing.T) {
+	addr, _ := statusPrinter(t, "silent", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	s, err := SendConfirmed(ctx, "tcp://"+addr, 10*time.Second, []byte("ticket"))
+	if err != nil || s.Done != DoneNoReply || s.Waited > 2*time.Second {
+		t.Fatalf("want delivered, no reply, soon after the cancel; got %+v, %v", s, err)
+	}
+}
+
+// SendContext (no wait) and non-TCP targets send no status request.
+func TestNoStatusRequestWithoutAWaitOrOffTCP(t *testing.T) {
+	addr, got := statusPrinter(t, "silent", 0)
+	if n, err := SendContext(context.Background(), "tcp://"+addr, []byte("ticket")); err != nil || n != 6 {
+		t.Fatalf("send: %d, %v", n, err)
+	}
+	if stream := <-got; string(stream) != "ticket" {
+		t.Fatalf("SendContext must not ask for status, printer got %q", stream)
+	}
+	path := filepath.Join(t.TempDir(), "out")
+	s, err := SendConfirmed(context.Background(), "file://"+path, time.Second, []byte("ticket"))
+	if err != nil || s.Done != DoneUnchecked || s.Bytes != 6 {
+		t.Fatalf("file target: want unchecked, 6 bytes; got %+v, %v", s, err)
+	}
+}
