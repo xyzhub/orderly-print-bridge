@@ -76,10 +76,14 @@ func newTCPPrinterFake(t *testing.T, stallAt int) *tcpPrinterFake {
 					got += n
 					f.mu.Lock()
 					f.streams[idx] = append(f.streams[idx], want[:n]...)
+					answer := bytes.HasSuffix(f.streams[idx], transport.DoneQuery)
 					f.mu.Unlock()
 					if err != nil {
 						close(doneCh)
 						return
+					}
+					if answer { // GS r 1: "printed, paper present"
+						_, _ = c.Write([]byte{0x00})
 					}
 				}
 				<-f.release // stopped: hold the connection, read nothing more
@@ -179,8 +183,8 @@ func TestJobStuckInTheKernelIsClosedOffNotAckedPrinted(t *testing.T) {
 	}
 	// The close-off is its own connection, wholly taken before the kitchen
 	// ticket's connection (and its ESC @) is opened.
-	assertStream(t, fp.stream(1), recovery)
-	assertStream(t, fp.stream(2), s2)
+	assertStream(t, fp.stream(1), cat(recovery, gsR1))
+	assertStream(t, fp.stream(2), cat(s2, gsR1))
 	if k := ackFor(t, srv, "kitchen"); k.Status != api.StatusPrinted {
 		t.Fatalf("kitchen: want printed behind the close-off, got %+v", k)
 	}
@@ -232,7 +236,8 @@ func TestMinimumGapBetweenJobsOnOnePrinter(t *testing.T) {
 	srv.Enqueue(api.Job{ID: "b", Kind: api.KindReceipt, Printer: &printer, Dots: 576}, makePNG(t, 576, 60))
 	_ = b.Tick(context.Background())
 	_ = b.Tick(context.Background())
-	if len(waits) != 1 || waits[0] < 2*time.Second || waits[0] > 3*time.Second {
-		t.Fatalf("want one wait of 2-3 s before job b, got %v", waits)
+	most := printSettle + 60*time.Second/DoneRowsPerSecond + MinJobGap // answered at once: 3.15 s
+	if len(waits) != 1 || waits[0] < MinJobGap || waits[0] > most {
+		t.Fatalf("want one wait of %s-%s before job b, got %v", MinJobGap, most, waits)
 	}
 }

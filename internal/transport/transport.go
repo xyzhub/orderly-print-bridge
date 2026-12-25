@@ -78,9 +78,82 @@ func SendParts(target string, parts ...[]byte) (int, error) {
 // and the connection is reset rather than closed so the kernel stops feeding
 // the dead job's tail into the printer. The caller closes the job off.
 func SendContext(ctx context.Context, target string, parts ...[]byte) (int, error) {
+	if strings.HasPrefix(target, "tcp://") {
+		s, err := sendTCP(ctx, strings.TrimPrefix(target, "tcp://"), parts, 0)
+		return s.Bytes, err
+	}
+	return sendLocal(target, parts)
+}
+
+// Done says how the end of a job's PRINTING (not its delivery) was established.
+type Done int
+
+const (
+	// DoneUnchecked: no status request was sent (not tcp://, or no wait asked).
+	DoneUnchecked Done = iota
+	// DoneConfirmed: the printer answered the status request, which it does
+	// only once it has worked through everything sent before it, the cut
+	// included.
+	DoneConfirmed
+	// DoneNoReply: no answer within the wait. The printer may not support the
+	// request, or may still be printing; the caller pauses instead.
+	DoneNoReply
+	// DoneClosed: the connection ended (reset, EOF, write error) before any
+	// answer. Every job byte was already acknowledged, so the job is still
+	// delivered; the caller pauses instead.
+	DoneClosed
+)
+
+func (d Done) String() string {
+	switch d {
+	case DoneConfirmed:
+		return "confirmed"
+	case DoneNoReply:
+		return "no reply"
+	case DoneClosed:
+		return "connection closed"
+	}
+	return "unchecked"
+}
+
+// DoneQuery is ESC/POS `GS r 1` (transmit paper sensor status). It is NOT a
+// real-time command: the printer answers it only when its command processing
+// reaches it, i.e. after the image, the feed and the cut before it. A var only
+// because Go has no constant slices; never modified.
+var DoneQuery = []byte{0x1d, 0x72, 0x01}
+
+// doneWriteTimeout bounds writing the three query bytes.
+const doneWriteTimeout = 2 * time.Second
+
+// Sent is the outcome of SendConfirmed.
+type Sent struct {
+	// Bytes is the count of the job's own bytes that reached the printer (the
+	// status request is never counted: it is not part of the job, and the
+	// close-off after a partial write is computed from this offset).
+	Bytes int
+	// Done is how the end of printing was established.
+	Done Done
+	// Waited is the time from the printer acknowledging the job's last byte to
+	// its answer, or to giving up on one.
+	Waited time.Duration
+}
+
+// SendConfirmed is SendContext that, on tcp://, after every job byte is
+// acknowledged, sends DoneQuery on the same connection and waits up to wait
+// for the answer before closing. Nothing that happens after the job's last
+// byte was acknowledged is an error: a printer that never answers, or drops the
+// connection instead, still has the whole job, and Sent.Done says which it was.
+// With wait <= 0, or on any other transport, it is SendContext.
+func SendConfirmed(ctx context.Context, target string, wait time.Duration, parts ...[]byte) (Sent, error) {
+	if strings.HasPrefix(target, "tcp://") {
+		return sendTCP(ctx, strings.TrimPrefix(target, "tcp://"), parts, wait)
+	}
+	n, err := sendLocal(target, parts)
+	return Sent{Bytes: n}, err
+}
+
+func sendLocal(target string, parts [][]byte) (int, error) {
 	switch {
-	case strings.HasPrefix(target, "tcp://"):
-		return sendTCP(ctx, strings.TrimPrefix(target, "tcp://"), parts)
 	case strings.HasPrefix(target, "usb://"):
 		// usb:///dev/usb/lp0 -> /dev/usb/lp0  (strip scheme, keep leading slash)
 		return sendUSB(strings.TrimPrefix(target, "usb://"), parts)
@@ -134,10 +207,10 @@ func writeParts(w interface {
 	return sent, nil
 }
 
-func sendTCP(ctx context.Context, hostPort string, parts [][]byte) (int, error) {
+func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Duration) (Sent, error) {
 	conn, err := dialTCP(hostPort)
 	if err != nil {
-		return 0, err
+		return Sent{}, err
 	}
 	sent := 0
 	acked := func() int {
@@ -161,10 +234,10 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte) (int, error) 
 		}
 		return nil
 	}
-	giveUp := func(err error) (int, error) {
+	giveUp := func(err error) (Sent, error) {
 		n := acked()
 		abort(conn)
-		return n, fmt.Errorf("write to printer %s: %w", hostPort, err)
+		return Sent{Bytes: n}, fmt.Errorf("write to printer %s: %w", hostPort, err)
 	}
 
 	for i, p := range parts {
@@ -198,9 +271,106 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte) (int, error) 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	out := Sent{Bytes: sent}
+	if wait > 0 {
+		out.Done, out.Waited = awaitDone(ctx, conn, wait)
+	}
 	conn.Close()
-	return sent, nil
+	return out, nil
 }
+
+// isAnswer says whether b can be the answer to GS r 1: bits 4 and 7 are fixed
+// at 0 in it. A byte with bit 4 set is not (an automatic status back block
+// starts with one).
+func isAnswer(b byte) bool { return b&0x90 == 0 }
+
+// isASBHeader matches the first byte of a 4-byte automatic status back block
+// (bits 0, 1 and 7 at 0, bit 4 at 1). Its 3 following bytes have bits 4 and 7
+// at 0 too, so they are skipped rather than taken for the answer.
+func isASBHeader(b byte) bool { return b&0x93 == 0x10 }
+
+// drainInput reads and drops whatever the printer has sent, for up to d. It
+// runs before the request (so a stale byte is not taken for the answer) and
+// before closing (unread bytes at close make the kernel send a reset).
+func drainInput(conn net.Conn, d time.Duration) error {
+	junk := make([]byte, 64)
+	for {
+		// d > 0: a deadline already in the past refuses the read without
+		// looking at what is buffered.
+		if err := conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+			return err
+		}
+		n, err := conn.Read(junk)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+}
+
+// awaitDone sends DoneQuery and waits up to wait (or until ctx ends) for a
+// byte that can be its answer (isAnswer; automatic status back blocks are
+// skipped). Its paper bits are not inspected: any answer means the printer has
+// processed everything before the query.
+func awaitDone(ctx context.Context, conn net.Conn, wait time.Duration) (Done, time.Duration) {
+	start := time.Now()
+	if err := drainInput(conn, time.Millisecond); err != nil {
+		return DoneClosed, time.Since(start)
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(doneWriteTimeout)); err != nil {
+		return DoneClosed, time.Since(start)
+	}
+	if _, err := conn.Write(DoneQuery); err != nil {
+		return DoneClosed, time.Since(start)
+	}
+	deadline := start.Add(wait)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return DoneClosed, time.Since(start)
+	}
+	// A cancelled job stops waiting at once (registered after the deadline is
+	// set, so the deadline cannot overwrite the cancellation).
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	buf := make([]byte, 16)
+	skip := 0
+	for {
+		n, err := conn.Read(buf)
+		for _, c := range buf[:n] {
+			switch {
+			case skip > 0:
+				skip--
+			case isAnswer(c):
+				waited := time.Since(start)
+				stop()
+				_ = drainInput(conn, doneDrain)
+				return DoneConfirmed, waited
+			case isASBHeader(c):
+				skip = 3
+			}
+		}
+		if err == nil {
+			continue
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return DoneNoReply, time.Since(start)
+		}
+		return DoneClosed, time.Since(start)
+	}
+}
+
+// doneDrain is how long to read off whatever follows the answer before
+// closing.
+const doneDrain = 50 * time.Millisecond
 
 // abort closes with a reset (SO_LINGER 0) so bytes still queued on this box
 // are dropped instead of trickling into the printer after we gave up.

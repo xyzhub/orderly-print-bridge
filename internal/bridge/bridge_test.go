@@ -45,6 +45,15 @@ func makePNG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
+// bytesOnly adapts a byte-count fake to Sender: it sends no status request,
+// so the bridge treats it like a usb: or file: target.
+func bytesOnly(f func(ctx context.Context, target string, parts ...[]byte) (int, error)) Sender {
+	return func(ctx context.Context, target string, _ time.Duration, parts ...[]byte) (transport.Sent, error) {
+		n, err := f(ctx, target, parts...)
+		return transport.Sent{Bytes: n}, err
+	}
+}
+
 func newBridge(t *testing.T, srv *apitest.Server, printers ...api.Printer) *Bridge {
 	t.Helper()
 	cfg := &config.Config{
@@ -63,6 +72,9 @@ func newBridge(t *testing.T, srv *apitest.Server, printers ...api.Printer) *Brid
 		HeartbeatInterval: time.Hour, // one heartbeat per test unless asked
 		AckTimeout:        DefaultAckTimeout,
 		Logf:              t.Logf,
+		// A fake printer that never answers the status request must not
+		// cost each send the real six seconds.
+		DonePauseMin: 200 * time.Millisecond,
 		// The settle gap and the zero-byte retry wait in real time otherwise.
 		Wait: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
 	}
@@ -144,10 +156,10 @@ func TestPartialWriteIsTerminalAndNeverRequeued(t *testing.T) {
 	b := newBridge(t, srv, printer)
 
 	sends := 0
-	b.Send = func(context.Context, string, ...[]byte) (int, error) {
+	b.Send = bytesOnly(func(context.Context, string, ...[]byte) (int, error) {
 		sends++
 		return 137, errors.New("write to printer 192.168.1.50:9100 (137 of 4096 bytes sent): connection reset by peer")
-	}
+	})
 
 	srv.Enqueue(api.Job{ID: "job_partial", Kind: api.KindReceipt, Printer: &printer, Dots: width},
 		makePNG(t, width, 120))
@@ -193,9 +205,9 @@ func TestZeroByteFailureIsRetryable(t *testing.T) {
 	srv := apitest.New(t)
 	printer, _ := fileSink(t, width)
 	b := newBridge(t, srv, printer)
-	b.Send = func(context.Context, string, ...[]byte) (int, error) {
+	b.Send = bytesOnly(func(context.Context, string, ...[]byte) (int, error) {
 		return 0, errors.New("connect to printer 192.168.1.50:9100: connection refused")
-	}
+	})
 	srv.Enqueue(api.Job{ID: "job_off", Kind: api.KindReceipt, Printer: &printer, Dots: width},
 		makePNG(t, width, 120))
 
@@ -222,10 +234,10 @@ func TestWidthMismatchAcksRenderFailedAndNeverResamples(t *testing.T) {
 	b := newBridge(t, srv, printer)
 
 	sends := 0
-	b.Send = func(ctx context.Context, target string, data ...[]byte) (int, error) {
+	b.Send = bytesOnly(func(ctx context.Context, target string, data ...[]byte) (int, error) {
 		sends++
 		return transport.SendContext(ctx, target, data...)
-	}
+	})
 
 	srv.Enqueue(api.Job{ID: "job_wide", Kind: api.KindReceipt, Printer: &printer, Dots: 512},
 		makePNG(t, 576, 200)) // the render came back at the wrong width
@@ -393,10 +405,10 @@ func TestJobThatOverrunsTheAckWindowAcksTimeout(t *testing.T) {
 	printer, _ := fileSink(t, 512)
 	b := newBridge(t, srv, printer)
 	b.AckTimeout = 50 * time.Millisecond
-	b.Send = func(context.Context, string, ...[]byte) (int, error) {
+	b.Send = bytesOnly(func(context.Context, string, ...[]byte) (int, error) {
 		time.Sleep(2 * time.Second)
 		return 0, nil
-	}
+	})
 	srv.Enqueue(api.Job{ID: "job_slow", Kind: api.KindReceipt, Printer: &printer, Dots: 512}, makePNG(t, 512, 100))
 
 	if err := b.Tick(context.Background()); err != nil {
@@ -476,7 +488,7 @@ func TestAcksUseTheServersVocabularyAndDropTheAlias(t *testing.T) {
 	srv := apitest.New(t)
 	printer, _ := fileSink(t, 512)
 	b := newBridge(t, srv, printer)
-	b.Send = func(context.Context, string, ...[]byte) (int, error) { return 0, errors.New("connection refused") }
+	b.Send = bytesOnly(func(context.Context, string, ...[]byte) (int, error) { return 0, errors.New("connection refused") })
 	srv.Enqueue(api.Job{ID: "j1", Kind: api.KindReceipt, Printer: &printer, Dots: 512}, makePNG(t, 512, 80))
 	srv.Enqueue(api.Job{ID: "j2", Kind: api.KindReceipt, Printer: &printer, Dots: 512}, makePNG(t, 576, 80))
 	_ = b.Tick(context.Background())

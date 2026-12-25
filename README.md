@@ -61,7 +61,7 @@ fetches are published by this repo's `release.yml`.)
 By hand, from the release:
 
 ```bash
-TAG=v1.2.1
+TAG=v1.2.2
 ARCH=amd64                                   # or arm64
 BASE=https://github.com/xyzhub/orderly-print-bridge/releases/download/$TAG
 curl -fsSLO $BASE/orderly-print-bridge-linux-$ARCH
@@ -354,16 +354,30 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   taken **nothing for 45 s** (`transport.StallTimeout`); then the socket is
   reset, the job acks `failed{partial}` with the acknowledged count, and the
   close-off above goes before the next job.
+- **Every byte taken is not printed.** On `tcp://`, after the cut the send
+  asks `GS r 1` (paper sensor status) on the same connection and waits up to
+  4 s for the answer, which the printer gives only once it has worked through
+  the cut (bytes that cannot be that answer, such as automatic status back,
+  are skipped). An answer never shortens the wait below the job's length at
+  400 rows/s plus 0.5 s. Without an answer (not supported, or the connection
+  drops), the next job waits out a pause of the print at 400 rows/s, at least
+  6 s, counted from the last byte taken. After 2 unanswered requests in a row
+  the printer is not asked again except on every 20th job or after 10
+  minutes; its jobs take the pause. Each job logs which way it went. `usb:`
+  and `file:` targets keep the estimate below. *Not yet bench-verified on the
+  Ariash heads: whether they answer `GS r 1` only after the cut is what the
+  logged answer time shows.*
 - **One job at a time per printer, at least 2.5 s apart.** The next job waits
-  until the previous one is wholly taken, then `MinJobGap` (2.5 s, or the
-  estimated print time of a long job at 800 rows/s if longer): at Ariash a job
-  sent within 5 s of the last stalled ~5x as often. A job that cannot start
+  until the previous one has printed (above), then `MinJobGap` (2.5 s); on
+  `usb:`/`file:`, until it is wholly taken, then 2.5 s or the estimated print
+  time of a long job at 800 rows/s if longer. At Ariash a job sent within 5 s
+  of the last stalled ~5x as often. A job that cannot start
   within 40 s of its claim acks retryable `offline` with zero bytes. A printer
   that is still taking a job does not stop the loop: after 5 s the job is left
   to its printer's goroutine (which acks it) and the other printers keep
   printing. The discovery sweep skips a printer that is mid-job.
 - **A zero-byte send** (refused, no route, dial timeout) is retried in place
-  after 1, 2, 4, 8 s, within 20 s, before acking `offline`; after that the
+  after 1, 2, 4, 8 s, within 20 s counted from the end of that wait, before acking `offline`; after that the
   printer is marked down and gets one attempt per job until a send gets
   through, so a dead kitchen printer cannot starve the receipts.
 - **An artifact whose width ≠ the printer's `widthDots` acks
