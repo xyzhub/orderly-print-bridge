@@ -61,7 +61,7 @@ fetches are published by this repo's `release.yml`.)
 By hand, from the release:
 
 ```bash
-TAG=v1.2.2
+TAG=v1.2.3
 ARCH=amd64                                   # or arm64
 BASE=https://github.com/xyzhub/orderly-print-bridge/releases/download/$TAG
 curl -fsSLO $BASE/orderly-print-bridge-linux-$ARCH
@@ -78,7 +78,9 @@ orderly-print-bridge self-update           # verify the digest, install, restart
 ```
 
 `self-update` reads the public release feed, **refuses anything outside the v1
-major line** (a v2 is a decision, not a download), fetches the asset and the
+major line** (a v2 is a decision, not a download), **installs only a release
+strictly newer than the running build** (semver order; never a downgrade, so
+publishing an older release does not roll boxes back), fetches the asset and the
 release's `SHA256SUMS`, verifies the digest, and only then renames the new
 binary into place. A digest that does not match aborts and keeps the running
 binary. Offline, or GitHub rate-limiting the venue's IP, is a logged skip and
@@ -261,7 +263,8 @@ if a receipt carries a real photo.
    filter (keeps thin Arabic strokes and QR modules legible when downscaling
    from a 1200px render to 576 dots). Width is padded up to a byte boundary.
 3. **1-bit** via threshold (default) or Floyd-Steinberg dither.
-4. **Emit ESC/POS:** `ESC @` init → optional center → the bitmap as **banded
+4. **Emit ESC/POS:** `ESC @` init (the daemon sends it only on the first job
+   after it starts, a failed send, a close-off or an idle spell) → optional center → the bitmap as **banded
    `GS v 0`** raster commands (128 rows per band, so cheap printer firmwares
    don't choke on one giant command) → feed → partial cut.
 5. **Transport:** raw TCP to `:9100`, or a raw write to a USB/character device,
@@ -356,23 +359,32 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   close-off above goes before the next job.
 - **Every byte taken is not printed.** On `tcp://`, after the cut the send
   asks `GS r 1` (paper sensor status) on the same connection and waits up to
-  4 s for the answer, which the printer gives only once it has worked through
-  the cut (bytes that cannot be that answer, such as automatic status back,
-  are skipped). An answer never shortens the wait below the job's length at
-  400 rows/s plus 0.5 s. Without an answer (not supported, or the connection
-  drops), the next job waits out a pause of the print at 400 rows/s, at least
-  6 s, counted from the last byte taken. After 2 unanswered requests in a row
+  4 s for the answer (bytes that cannot be that answer, such as automatic
+  status back, are skipped). An answer only means the printer has received
+  the data: it can come as soon as the request reaches it, before the paper
+  has moved (Ariash, 1.2.2: 12 of 45 receipts joined to their tickets). So,
+  answered or not, the next job waits out a pause of the print at 400 rows/s
+  plus 0.5 s, at least 6 s, counted from the last byte taken. A
+  reply that comes after the 4 s is read off before the connection is closed,
+  so it does not draw a reset. After 2 unanswered requests in a row
   the printer is not asked again except on every 20th job or after 10
   minutes; its jobs take the pause. Each job logs which way it went. `usb:`
   and `file:` targets keep the estimate below. *Not yet bench-verified on the
-  Ariash heads: whether they answer `GS r 1` only after the cut is what the
-  logged answer time shows.*
+  Ariash heads.* The LAN sweep does not dial or query a printer inside that
+  pause.
+- **No `ESC @` between back-to-back jobs.** A reset that reaches a printer
+  still working through the previous job can drop that job's feed and cut,
+  joining it to the next. Only the first job after the daemon starts, a send
+  that left a job half-taken, a close-off, or 30 s or more of the printer
+  sitting idle begins with `ESC @`.
 - **One job at a time per printer, at least 2.5 s apart.** The next job waits
   until the previous one has printed (above), then `MinJobGap` (2.5 s); on
   `usb:`/`file:`, until it is wholly taken, then 2.5 s or the estimated print
   time of a long job at 800 rows/s if longer. At Ariash a job sent within 5 s
-  of the last stalled ~5x as often. A job that cannot start
-  within 40 s of its claim acks retryable `offline` with zero bytes. A printer
+  of the last stalled ~5x as often. A job that cannot start because the
+  printer kept the line for 40 s of its own (the bridge's pauses between
+  jobs do not count; 75 s in all at most) acks retryable `offline` with zero
+  bytes. A printer
   that is still taking a job does not stop the loop: after 5 s the job is left
   to its printer's goroutine (which acks it) and the other printers keep
   printing. The discovery sweep skips a printer that is mid-job.
