@@ -245,6 +245,30 @@ func EncodeJob(src image.Image, opts Options) (*Job, error) {
 	return j, nil
 }
 
+// WithoutInit returns a copy of the job whose image does not start with ESC @.
+//
+// The daemon sends ESC @ only on the first job after a (re)start, a failed send
+// or a close-off. On a job that follows another, a reset that reaches a printer
+// still working through the previous job can (likely) throw away its pending
+// feed and cut, and the two come out joined (Ariash, 26 Dec 2026: 12 of 45
+// ticket+receipt pairs). Offsets are shifted, so Recovery on the copy is
+// computed against the bytes the copy actually sends. A job whose image does
+// not start with ESC @ is returned as it is.
+func (j *Job) WithoutInit() *Job {
+	if !bytes.HasPrefix(j.Image, cmdInit) || j.prefixLen < len(cmdInit) {
+		return j
+	}
+	k := len(cmdInit)
+	c := *j
+	c.Image = j.Image[k:]
+	c.prefixLen = j.prefixLen - k
+	c.bands = make([]band, len(j.bands))
+	for i, b := range j.bands {
+		c.bands[i] = band{off: b.off - k, data: b.data}
+	}
+	return &c
+}
+
 // Recovery returns the bytes that bring a printer back to a clean state after
 // a write of this job stopped once `sent` bytes had reached it. It NEVER
 // contains any of the job's content: a reprint could be a second invoice.

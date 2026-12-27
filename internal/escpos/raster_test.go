@@ -119,3 +119,45 @@ func TestRecoveryAlwaysCarriesTheZeroReserve(t *testing.T) {
 		}
 	}
 }
+
+// WithoutInit drops exactly the leading ESC @ and nothing else, and leaves the
+// original job (and Encode's output) untouched.
+func TestWithoutInitDropsOnlyTheLeadingReset(t *testing.T) {
+	j, err := EncodeJob(checkerboard(64, 20), Options{Width: 64, Threshold: 128, BandHeight: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := append([]byte(nil), j.Image...)
+	n := j.WithoutInit()
+	if !bytes.HasPrefix(j.Image, []byte{0x1b, 0x40}) || !bytes.Equal(j.Image, full) {
+		t.Fatal("WithoutInit must not change the original job")
+	}
+	if !bytes.Equal(n.Image, full[2:]) {
+		t.Fatalf("WithoutInit image must be the image less its first 2 bytes; got % x...", n.Image[:8])
+	}
+	if !bytes.Equal(n.Trailer, j.Trailer) || n.Rows != j.Rows {
+		t.Fatal("WithoutInit must keep the trailer and the row count")
+	}
+	if again := n.WithoutInit(); !bytes.Equal(again.Image, n.Image) {
+		t.Fatal("WithoutInit on a job without ESC @ must be a no-op")
+	}
+	// The stream still decodes to the same picture.
+	if _, err := Decode(append(append([]byte(nil), n.Image...), n.Trailer...)); err != nil {
+		t.Fatalf("a stream without ESC @ must still decode: %v", err)
+	}
+}
+
+// Recovery on a job sent without ESC @ is computed against the bytes that job
+// sends: the same close-off as the full job at the offset 2 bytes further on.
+func TestRecoveryOfAJobWithoutInitFollowsItsOwnOffsets(t *testing.T) {
+	j, err := EncodeJob(checkerboard(64, 20), Options{Width: 64, Threshold: 128, BandHeight: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := j.WithoutInit()
+	for sent := 0; sent <= len(n.Image); sent++ {
+		if got, want := n.Recovery(sent), j.Recovery(sent+2); !bytes.Equal(got, want) {
+			t.Fatalf("sent=%d: recovery without init differs from the full job's at %d", sent, sent+2)
+		}
+	}
+}

@@ -143,10 +143,12 @@ func assertPrintedWhole(t *testing.T, srv *apitest.Server, id string, n int) {
 	}
 }
 
-// A printer that answers GS r 1 once it has printed: the ticket's send ends
-// with the answer (no long pause), and the receipt follows the rest of the
-// length floor (0.5 s + 60 rows at 400 rows/s, less the 300 ms already spent)
-// plus MinJobGap.
+// A printer that answers GS r 1: the ticket's send ends with the answer (no
+// long wait on the socket), but the receipt still waits the rest of the whole
+// pause (DonePauseMin, less the 300 ms already spent) plus MinJobGap. An
+// answer proves the command was reached, not that the paper has moved (Ariash,
+// 1.2.2: answered at once, then 12 of 45 receipts joined to their tickets). The
+// receipt goes without ESC @.
 func TestStatusAnswerEndsTheJobWithoutTheLongPause(t *testing.T) {
 	fake := newStatusFake(t, "answer", 300*time.Millisecond)
 	ticket, waits, log, _, srv, s1, s2 := pairRun(t, fake, 6*time.Second)
@@ -154,14 +156,14 @@ func TestStatusAnswerEndsTheJobWithoutTheLongPause(t *testing.T) {
 	if ticket < 300*time.Millisecond || ticket > 3*time.Second {
 		t.Fatalf("the ticket's send should last until the answer (~300 ms), not the 6 s fallback; took %s", ticket)
 	}
-	most := printSettle + 60*time.Second/DoneRowsPerSecond - 300*time.Millisecond + MinJobGap // 2.85 s
-	if len(waits) != 1 || waits[0] < MinJobGap || waits[0] > most {
-		t.Fatalf("want one wait of %s-%s before the receipt, got %v", MinJobGap, most, waits)
+	want := 6*time.Second - 300*time.Millisecond + MinJobGap // 8.2 s
+	if len(waits) != 1 || waits[0] < want-200*time.Millisecond || waits[0] > want {
+		t.Fatalf("want one wait of ~%s before the receipt, got %v", want, waits)
 	}
 	assertStream(t, fake.stream(t, 0), cat(s1, gsR1))
-	assertStream(t, fake.stream(t, 1), cat(s2, gsR1))
+	assertStream(t, fake.stream(t, 1), cat(noInit(t, s2), gsR1))
 	assertPrintedWhole(t, srv, "kitchen", len(s1))
-	assertPrintedWhole(t, srv, "receipt", len(s2))
+	assertPrintedWhole(t, srv, "receipt", len(s2)-len(escInit))
 	if !strings.Contains(log, "finished printing (status answered") {
 		t.Fatalf("the log must say the print was confirmed:\n%s", log)
 	}
@@ -181,9 +183,9 @@ func TestNoStatusAnswerFallsBackToThePause(t *testing.T) {
 		t.Fatalf("the pause was spent waiting for the answer, so the receipt waits MinJobGap more; got %v", waits)
 	}
 	assertStream(t, fake.stream(t, 0), cat(s1, gsR1))
-	assertStream(t, fake.stream(t, 1), cat(s2, gsR1))
+	assertStream(t, fake.stream(t, 1), cat(noInit(t, s2), gsR1))
 	assertPrintedWhole(t, srv, "kitchen", len(s1))
-	assertPrintedWhole(t, srv, "receipt", len(s2))
+	assertPrintedWhole(t, srv, "receipt", len(s2)-len(escInit))
 	if !strings.Contains(log, "no answer to the status request (no reply after") {
 		t.Fatalf("the log must say the fallback pause was used:\n%s", log)
 	}
@@ -221,9 +223,9 @@ func TestResetInsteadOfAnAnswerIsPrintedAndPaused(t *testing.T) {
 		t.Fatalf("want the receipt held for the pause + MinJobGap (%s), got %v", pause+MinJobGap, waits)
 	}
 	assertStream(t, fake.stream(t, 0), cat(s1, gsR1))
-	assertStream(t, fake.stream(t, 1), cat(s2, gsR1)) // no close-off bytes
+	assertStream(t, fake.stream(t, 1), cat(noInit(t, s2), gsR1)) // no close-off bytes
 	assertPrintedWhole(t, srv, "kitchen", len(s1))
-	assertPrintedWhole(t, srv, "receipt", len(s2))
+	assertPrintedWhole(t, srv, "receipt", len(s2)-len(escInit))
 	if !strings.Contains(log, "no answer to the status request (connection closed after") {
 		t.Fatalf("the log must say the connection closed and the pause was used:\n%s", log)
 	}
@@ -400,7 +402,7 @@ func TestQuietPrinterIsAskedAgainAfterTenMinutes(t *testing.T) {
 	_ = b.Tick(context.Background())
 
 	s := streamFor(t, png, printer)
-	assertStream(t, fp.bytes(), cat(s, s, gsR1, s, gsR1))
+	assertStream(t, fp.bytes(), cat(s, noInit(t, s), gsR1, noInit(t, s), gsR1))
 	if l.quiet || !strings.Contains(strings.Join(lines, "\n"), "answers the status request again") {
 		t.Fatalf("an answer on the re-ask must end the quiet state and be logged (quiet=%v):\n%s", l.quiet, strings.Join(lines, "\n"))
 	}

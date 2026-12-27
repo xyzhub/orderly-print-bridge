@@ -164,6 +164,16 @@ func trailerFor(cutMode string) []byte {
 
 func zeros(n int) []byte { return make([]byte, n) }
 
+// noInit is a stream as the bridge sends it on any job but the first after a
+// (re)start, a failed send or a close-off: without its leading ESC @.
+func noInit(t *testing.T, s []byte) []byte {
+	t.Helper()
+	if !bytes.HasPrefix(s, escInit) {
+		t.Fatalf("stream does not start with ESC @: % x", s[:min(8, len(s))])
+	}
+	return s[len(escInit):]
+}
+
 func cat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
 func streamFor(t *testing.T, png []byte, printer api.Printer) []byte {

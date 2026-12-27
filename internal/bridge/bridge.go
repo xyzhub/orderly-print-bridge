@@ -20,13 +20,18 @@
 //     still going, and a job dialled then can cost the previous one its feed
 //     and cut (Ariash, 1.2.1: 20 of 222 ticket+receipt pairs had an 18-20 s
 //     receipt). So on tcp:// the send asks `GS r 1` after the cut and waits for
-//     the answer, which comes only once the printer has worked through the
-//     cut, and never sooner than the job's length at DoneRowsPerSecond; with
-//     no answer it pauses for the print at DoneRowsPerSecond, at least
-//     DonePauseMin, and after StatusMissLimit misses it stops asking (but for
+//     the answer; answered or not, the next job waits the whole pause for the
+//     print (at DoneRowsPerSecond, at least DonePauseMin), counted from the
+//     last byte acknowledged, because a printer answers once the command
+//     reaches it, before the paper has moved (Ariash, 1.2.2: 12 of 45 pairs
+//     joined). After StatusMissLimit misses it stops asking (but for
 //     a re-ask every StatusReprobeJobs jobs or StatusReprobeEvery). At Ariash a job dialled within 5 s of the previous
 //     one's end stalled 0.52% of the time (16/3105), ~5x the 0.11% after a
 //     longer gap (usually a receipt right behind its kitchen ticket).
+//   - ESC @ goes only at the start of the first job after the daemon starts,
+//     a failed send or a close-off (printerLine.ready). On every other job a
+//     reset arriving while the printer still works through the previous one
+//     can drop that job's feed and cut, joining it to this one.
 //   - An artifact whose width is not the printer's widthDots acks
 //     `failed{render_failed}` and prints NOTHING. It is never resampled: a
 //     silently rescaled receipt is a quality regression discovered on paper,
@@ -160,8 +165,8 @@ const printSettle = 500 * time.Millisecond
 // waits this long for the rows, measured from the last byte acknowledged.
 const DoneRowsPerSecond = 400
 
-// DonePauseMin is the least that fallback pause lasts (Bridge.DonePauseMin
-// overrides it for the tests).
+// DonePauseMin is the least the pause after a tcp:// job lasts, answered or
+// not (Bridge.DonePauseMin overrides it for the tests).
 const DonePauseMin = 6 * time.Second
 
 // DoneAnswerMax caps how long a send keeps its connection open for the answer
@@ -189,6 +194,12 @@ type printerLine struct {
 	// the loop is one job at a time, so retrying for a dead kitchen printer
 	// would starve the receipts of a working one.
 	down bool
+	// ready is set once a job has gone through whole since the daemon
+	// started, and cleared by any failed send and by a close-off. While it is
+	// set a job goes WITHOUT its leading ESC @ (escpos.Job.WithoutInit): a
+	// reset that reaches a printer still busy with the previous job can drop
+	// that job's feed and cut, joining it to the next (Ariash, 26 Dec 2026).
+	ready bool
 	// misses counts tcp:// status requests in a row with no answer. At
 	// StatusMissLimit the printer goes quiet: jobs skip the request and take
 	// the fallback pause, and every StatusReprobeJobs-th job, or the first
@@ -259,8 +270,8 @@ type Bridge struct {
 
 	Send  Sender
 	Probe Prober
-	// DonePauseMin is the floor of the fallback pause after a tcp:// job
-	// whose printer did not answer the status request. 0 means DonePauseMin.
+	// DonePauseMin is the floor of the pause after a tcp:// job, whether or
+	// not its printer answered the status request. 0 means DonePauseMin.
 	DonePauseMin time.Duration
 	// Discover runs the LAN + USB sweep. nil disables discovery entirely.
 	Discover Sweeper
@@ -966,7 +977,8 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		probe := isTCP && l.probeDue(b.now(), false)
 		// The dial-retry budget counts from here, after the settle, so a
 		// long pause behind the previous job does not eat the retries.
-		s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), l.recovery)
+		rec := l.recovery
+		s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte { return [][]byte{rec} })
 		n := s.Bytes
 		if err != nil {
 			// What the printer acknowledged is done; only the rest stays owed
@@ -984,6 +996,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		b.logf("printer %s: interrupted print closed off (%d byte(s): image completed with blank rows, fed, cut, reset); nothing was reprinted",
 			printer.Name, n)
 		l.recovery = nil
+		l.ready = false // the next job starts from ESC @
 		b.markDone(printer.Name, "the close-off", l, s, 0, wait, MinJobGap, isTCP && !probe)
 		if err := b.settle(ctx, l); err != nil {
 			return jobOutcome{noAck: true, err: err}
@@ -992,7 +1005,19 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 
 	wait := b.donePause(enc.Rows)
 	probe := isTCP && l.probeDue(b.now(), true)
-	s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), enc.Image, enc.Trailer)
+	// ESC @ only on the first job after a (re)start, a failed send or a
+	// close-off. The choice is made per attempt (a zero-byte failure clears
+	// l.ready, so its retry carries the reset), and sent is the variant that
+	// went, so a partial write is closed off against the bytes it really sent.
+	full, sent := enc, enc
+	s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte {
+		sent = full
+		if l.ready {
+			sent = full.WithoutInit()
+		}
+		return [][]byte{sent.Image, sent.Trailer}
+	})
+	enc = sent
 	n := s.Bytes
 	if err != nil {
 		if n > 0 {
@@ -1015,6 +1040,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true,
 			detail: truncate(err.Error()), err: err}
 	}
+	l.ready = true
 	b.markDone(printer.Name, fmt.Sprintf("a %d-row job", enc.Rows), l, s, enc.Rows, wait,
 		max(MinJobGap, printSettle+time.Duration(enc.Rows)*time.Second/PrintRowsPerSecond), isTCP && !probe)
 	return jobOutcome{printed: true, bytes: n}
@@ -1031,8 +1057,9 @@ func answerWait(probe bool, wait time.Duration) time.Duration {
 
 // markDone sets when the next job may start on l, by how the end of printing
 // was established, and logs which way it went. rows is the job's length (0
-// for the close-off); wait is the fallback pause, counted from the last byte
-// acknowledged (the send waited up to DoneAnswerMax of it for an answer);
+// for the close-off); wait is the pause for the print, answered or not,
+// counted from the last byte acknowledged (the send waited up to DoneAnswerMax
+// of it for an answer);
 // unchecked is the old estimate, kept for transports that send no status
 // request (usb:, file:); skipped means a tcp:// send left the request out
 // because the printer has not been answering.
@@ -1043,11 +1070,14 @@ func (b *Bridge) markDone(name, what string, l *printerLine, s transport.Sent, r
 	}
 	switch {
 	case s.Done == transport.DoneConfirmed:
-		// An answer never makes the wait shorter than the print can take at
-		// DoneRowsPerSecond: a printer that answers early (from its receive
-		// buffer, say) must not let the next job in under a long ticket.
-		floor := printSettle + time.Duration(rows)*time.Second/DoneRowsPerSecond
-		rest := max(0, floor-s.Waited)
+		// An answer never makes the wait shorter than the fallback pause
+		// (donePause: DonePauseMin, or the print at DoneRowsPerSecond if
+		// longer). A printer can answer GS r 1 as soon as the command reaches
+		// it, before the paper has moved (Ariash, 26 Dec 2026: the ticket was
+		// reported finished 1.4-1.8 s in, and 12 of 45 receipts dialled soon
+		// after came out joined to it with no cut), so an answer proves
+		// nothing about the paper.
+		rest := max(0, wait-s.Waited)
 		l.busyUntil = now.Add(rest + MinJobGap)
 		b.logf("printer %s: %s finished printing (status answered %d ms after its last byte); next job in %s",
 			name, what, s.Waited.Milliseconds(), rest+MinJobGap)
@@ -1079,12 +1109,17 @@ func (b *Bridge) settle(ctx context.Context, l *printerLine) error {
 // caller passes the time after its settle, so the pause behind the previous
 // job does not eat the budget) — and
 // not at all while the printer is marked down (printerLine.down).
-func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLine, target string, doneWait time.Duration, parts ...[]byte) (transport.Sent, error) {
+func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLine, target string, doneWait time.Duration, parts func() [][]byte) (transport.Sent, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return transport.Sent{}, err
 		}
-		s, err := b.Send(ctx, target, doneWait, parts...)
+		s, err := b.Send(ctx, target, doneWait, parts()...)
+		if err != nil {
+			// Whatever the printer went through (a reboot, a half-taken job),
+			// the next thing sent to it starts with ESC @.
+			l.ready = false
+		}
 		if err == nil || s.Bytes > 0 {
 			l.down = false
 			return s, err
