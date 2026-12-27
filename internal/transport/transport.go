@@ -275,8 +275,41 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 	if wait > 0 {
 		out.Done, out.Waited = awaitDone(ctx, conn, wait)
 	}
-	conn.Close()
+	if out.Done == DoneClosed {
+		conn.Close()
+	} else {
+		closeDrained(conn, LateReplyDrain)
+	}
 	return out, nil
+}
+
+// LateReplyDrain bounds how long a finished send keeps reading after it has
+// said it is done writing. A var for the tests. Kept small: DoneAnswerMax plus
+// this must stay inside the daemon's DetachAfter.
+var LateReplyDrain = 300 * time.Millisecond
+
+// closeDrained ends a connection whose job is delivered without a reset: it
+// half-closes (FIN), then reads and drops whatever the printer still sends
+// (typically a status answer that came after the wait gave up) until the
+// printer closes its side or d has passed, then closes. Unread bytes at close,
+// or bytes that land after it, make Linux answer with a reset, and some
+// printers clear their buffer on a reset (the job's feed and cut with it).
+func closeDrained(conn net.Conn, d time.Duration) {
+	defer conn.Close()
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err != nil {
+			return
+		}
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(d)); err != nil {
+		return
+	}
+	junk := make([]byte, 64)
+	for {
+		if _, err := conn.Read(junk); err != nil {
+			return // EOF (the printer closed), the deadline, or a reset
+		}
+	}
 }
 
 // isAnswer says whether b can be the answer to GS r 1: bits 4 and 7 are fixed

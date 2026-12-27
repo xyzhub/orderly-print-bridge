@@ -233,3 +233,96 @@ func TestCloseAfterTheAnswerIsNotAReset(t *testing.T) {
 		t.Fatal("the printer never saw the connection close")
 	}
 }
+
+// A status answer that comes after the wait gave up is read off before the
+// connection is closed, so it does not land on a closed socket and draw a
+// reset (some printers clear their buffer, the job's feed and cut with it, on
+// a reset). The fake answers 100 ms after the wait ends and sends one more
+// byte 30 ms later (that write fails if the first drew a reset), then reads:
+// it must see the bridge's clean close (EOF), not a reset.
+func TestLateAnswerIsDrainedBeforeTheClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	const wait = 200 * time.Millisecond
+	result := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			result <- err
+			return
+		}
+		defer c.Close()
+		var stream []byte
+		buf := make([]byte, 4096)
+		for !bytes.HasSuffix(stream, DoneQuery) {
+			n, err := c.Read(buf)
+			stream = append(stream, buf[:n]...)
+			if err != nil {
+				result <- err
+				return
+			}
+		}
+		time.Sleep(wait + 100*time.Millisecond)
+		_, _ = c.Write([]byte{0x00})
+		// A second write fails if the first landed on a closed socket and
+		// drew a reset.
+		time.Sleep(30 * time.Millisecond)
+		if _, err := c.Write([]byte{0x00}); err != nil {
+			result <- err
+			return
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Read(buf)
+		result <- err
+	}()
+	start := time.Now()
+	s, err := SendConfirmed(context.Background(), "tcp://"+ln.Addr().String(), wait, []byte("ticket"))
+	if err != nil || s.Done != DoneNoReply {
+		t.Fatalf("want delivered with no reply inside the wait, got %+v, %v", s, err)
+	}
+	if took := time.Since(start); took > wait+LateReplyDrain+200*time.Millisecond {
+		t.Fatalf("the drain must be bounded by LateReplyDrain (%s); the send took %s", LateReplyDrain, took)
+	}
+	select {
+	case e := <-result:
+		if e != io.EOF {
+			t.Fatalf("the printer saw %v; want its late answer read and a clean close (EOF)", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the printer never saw the connection close")
+	}
+}
+
+// A printer that never answers and never closes its side: the drain gives up
+// after LateReplyDrain, so a silent printer does not hold the send open.
+func TestDrainIsBoundedOnASilentPrinter(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(c, int64(len("ticket")+len(DoneQuery))))
+		<-hold // reads nothing more, never closes
+	}()
+	const wait = 100 * time.Millisecond
+	start := time.Now()
+	s, err := SendConfirmed(context.Background(), "tcp://"+ln.Addr().String(), wait, []byte("ticket"))
+	took := time.Since(start)
+	if err != nil || s.Done != DoneNoReply {
+		t.Fatalf("want no reply, got %+v, %v", s, err)
+	}
+	if took < wait+LateReplyDrain-50*time.Millisecond || took > wait+LateReplyDrain+300*time.Millisecond {
+		t.Fatalf("want the send to end ~%s after the wait (the drain), took %s", LateReplyDrain, took)
+	}
+}
