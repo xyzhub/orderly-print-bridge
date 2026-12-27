@@ -10,6 +10,9 @@
 //     SHA256SUMS entry for exactly this asset, and only then is it renamed into
 //     place. A mismatch removes the temp file and leaves the running binary
 //     untouched — that is a test, not a comment.
+//   - It installs only a release STRICTLY NEWER than the running build
+//     (version.Compare). A box running a hand-installed build ahead of the
+//     published release is never taken back down.
 //   - It refuses anything outside the CURRENT MAJOR. A v2 is a decision an
 //     operator makes after reading what changed, never something a nightly
 //     timer downloads.
@@ -64,7 +67,8 @@ const (
 )
 
 var (
-	// ErrUpToDate — the latest release IS what is running.
+	// ErrUpToDate — the latest release is not newer than what is running
+	// (the same, older, or not comparable). Nothing is installed.
 	ErrUpToDate = errors.New("update: already running the latest release")
 	// ErrDifferentMajor — the latest release is outside this binary's major
 	// line. Never downloaded; an operator decides.
@@ -213,6 +217,18 @@ func (u *Updater) Check(ctx context.Context) (*Release, error) {
 	}
 	if got, want := version.Major(latest), version.Major(u.current()); got != want || got == 0 {
 		return &rel, fmt.Errorf("%w (running v%d, latest %s)", ErrDifferentMajor, want, rel.TagName)
+	}
+	// Only a strictly newer release is installed. "Different" is not enough:
+	// a box with a hand-installed build ahead of the published release (1.2.2
+	// at Ariash, 26 Dec 2026) was quietly taken back to 1.2.1 by the nightly
+	// timer. A version either side cannot be read is not installed either.
+	switch c, ok := version.Compare(latest, u.current()); {
+	case !ok:
+		return &rel, fmt.Errorf("%w (cannot compare running %s with %s; not installing)", ErrUpToDate, u.current(), rel.TagName)
+	case c < 0:
+		return &rel, fmt.Errorf("%w (running %s is newer than the latest release %s; not downgrading)", ErrUpToDate, u.current(), rel.TagName)
+	case c == 0:
+		return &rel, ErrUpToDate
 	}
 	return &rel, nil
 }

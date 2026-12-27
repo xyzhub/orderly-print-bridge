@@ -236,3 +236,45 @@ func TestAssetNamesAreTheContract(t *testing.T) {
 		t.Fatalf("asset name drifted to %q", got)
 	}
 }
+
+// Only a strictly newer release is installed. Ariash, 26 Dec 2026: a
+// hand-installed 1.2.2 was taken back to 1.2.1 by the nightly timer because
+// the check installed whatever differed.
+func TestOnlyAStrictlyNewerReleaseIsInstalled(t *testing.T) {
+	for _, c := range []struct {
+		running, latest string
+		install         bool
+	}{
+		{"1.2.2", "v1.2.1", false}, // the Ariash downgrade
+		{"1.2.10", "v1.2.9", false},
+		{"1.2.3", "v1.2.3-rc.1", false},
+		{"1.2.3-rc.2", "v1.2.3-rc.10", true},
+		{"1.2.3-rc.1", "v1.2.3", true},
+		{"1.2.2", "v1.2.3", true},
+		{"1.2.9", "v1.2.10", true},
+		{"v1.2.2", "v1.2.3+build.5", true},
+		{"1.2.2", "v1.2.2+build.5", false},
+		{"1.2.2", "v1.x.3", false}, // unreadable: never installed
+	} {
+		t.Run(c.running+"->"+c.latest, func(t *testing.T) {
+			target := writeFakeBinary(t, "OLD BINARY")
+			f := &fakeGitHub{tag: c.latest, binary: []byte("NEW")}
+			u := newUpdater(t, f, c.running, target)
+			rel, err := u.Check(context.Background())
+			if c.install {
+				if err != nil || rel == nil {
+					t.Fatalf("want an install offered, got %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUpToDate) || !Skippable(err) {
+				t.Fatalf("want a skippable ErrUpToDate (no install), got %v", err)
+			}
+			for path := range f.hits {
+				if strings.HasSuffix(path, f.assetName) || strings.HasSuffix(path, ChecksumFile) {
+					t.Fatalf("nothing may be downloaded when not installing; fetched %s", path)
+				}
+			}
+		})
+	}
+}
