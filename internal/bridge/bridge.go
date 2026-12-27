@@ -995,6 +995,11 @@ func (b *Bridge) backToBack(l *printerLine) bool {
 // takeSlot waits for l's slot. The wait is given up when the time not spent
 // in the bridge's own pause passes HoldLimit, or the whole wait from the claim
 // passes holdCap, or ctx ends.
+//
+// The waiter stays in ONE blocking send on the slot for the whole wait, so
+// waiters are served in the order they arrived (Go queues blocked senders
+// first in, first out) and jobs print in claim order. A watcher goroutine
+// checks the limits every holdTick and closes giveUp when one passes.
 func (b *Bridge) takeSlot(ctx context.Context, l *printerLine, claimed time.Time) (held bool, err error) {
 	select {
 	case l.slot <- struct{}{}:
@@ -1002,21 +1007,32 @@ func (b *Bridge) takeSlot(ctx context.Context, l *printerLine, claimed time.Time
 	default:
 	}
 	pausedAt := l.pausedTotal(b.now())
-	tick := time.NewTicker(holdTick)
-	defer tick.Stop()
-	for {
-		select {
-		case l.slot <- struct{}{}:
-			return true, nil
-		case <-tick.C:
-			now := b.now()
-			waited := now.Sub(claimed)
-			if waited-(l.pausedTotal(now)-pausedAt) > HoldLimit || waited > holdCap(b.AckTimeout) {
-				return false, nil
+	giveUp, stop := make(chan struct{}), make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(holdTick)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				now := b.now()
+				waited := now.Sub(claimed)
+				if waited-(l.pausedTotal(now)-pausedAt) > HoldLimit || waited > holdCap(b.AckTimeout) {
+					close(giveUp)
+					return
+				}
 			}
-		case <-ctx.Done():
-			return false, ctx.Err()
 		}
+	}()
+	select {
+	case l.slot <- struct{}{}:
+		return true, nil
+	case <-giveUp:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
 	}
 }
 
@@ -1089,10 +1105,12 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 
 	wait := b.donePause(enc.Rows)
 	probe := isTCP && l.probeDue(b.now(), true)
-	// ESC @ only on the first job after a (re)start, a failed send or a
-	// close-off. The choice is made per attempt (a zero-byte failure clears
-	// l.ready, so its retry carries the reset), and sent is the variant that
-	// went, so a partial write is closed off against the bytes it really sent.
+	// ESC @ unless the job is back-to-back behind one that went through whole
+	// (l.ready and backToBack; see printerLine.ready). The choice is made per
+	// attempt (a zero-byte failure past InitAfterIdle clears l.ready, and a
+	// retry can itself pass InitAfterIdle, so the retry may carry the reset),
+	// and sent is the variant that went, so a partial write is closed off
+	// against the bytes it really sent.
 	full, sent := enc, enc
 	s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte {
 		sent = full

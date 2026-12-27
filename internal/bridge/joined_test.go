@@ -258,3 +258,105 @@ func TestPartialWriteOnAJobWithoutInitIsClosedOffAtItsOwnOffset(t *testing.T) {
 	assertPartial(t, srv, "receipt", stall)
 	assertPrintedWhole(t, srv, "kitchen", len(s2))
 }
+
+// Jobs queued on one printer print in the order they were claimed: each waiter
+// stays in one blocking send on the slot, so none rejoins the queue behind
+// later ones while it waits.
+func TestQueuedJobsPrintInClaimOrder(t *testing.T) {
+	newFakePrinter(t)
+	srv := apitest.New(t)
+	printer := tcpPrinter("")
+	b := newBridge(t, srv, printer)
+	b.DonePauseMin = DonePauseMin
+	clock := &fakeClock{}
+	b.Now = clock.now
+	// The pause takes a little real time too, so later jobs really queue up
+	// behind it while the watcher ticks.
+	b.Wait = func(ctx context.Context, d time.Duration) error {
+		clock.advance(d)
+		time.Sleep(3 * holdTick)
+		return ctx.Err()
+	}
+	oldDetach := DetachAfter
+	DetachAfter = 20 * time.Millisecond
+	t.Cleanup(func() { DetachAfter = oldDetach })
+
+	const n = 8
+	var mu sync.Mutex
+	var order []int
+	b.Send = func(ctx context.Context, target string, wait time.Duration, parts ...[]byte) (transport.Sent, error) {
+		mu.Lock()
+		order = append(order, len(parts[0]))
+		mu.Unlock()
+		return transport.SendConfirmed(ctx, target, wait, parts...)
+	}
+	want := make([]int, n)
+	for i := range n {
+		png := makePNG(t, 576, 20+i) // a distinct length per job
+		want[i] = len(streamFor(t, png, printer)) - len(trailerFor(""))
+		srv.Enqueue(api.Job{ID: fmt.Sprintf("j%d", i), Kind: api.KindReceipt, Printer: &printer, Dots: 576}, png)
+	}
+	for range n {
+		_ = b.Tick(context.Background())
+	}
+	b.WaitForPrinters()
+
+	if len(order) != n {
+		t.Fatalf("want %d sends, got %d", n, len(order))
+	}
+	for i := range n {
+		w := want[i]
+		if i > 0 {
+			w -= len(escInit) // back-to-back: no ESC @
+		}
+		if order[i] != w {
+			t.Fatalf("send %d was %d image bytes, want %d (job j%d): jobs printed out of claim order %v", i, order[i], w, i, order)
+		}
+	}
+}
+
+// holdCap at the default ack budget: a job that waits behind nothing but the
+// bridge's own pauses is still handed back once 75 s (3/4 of 100 s) have
+// passed since its claim, so a late slot leaves time to send and be acked.
+func TestHoldCapAtTheDefaultAckBudget(t *testing.T) {
+	srv := apitest.New(t)
+	printer := tcpPrinter("")
+	b := newBridge(t, srv, printer)
+	if b.AckTimeout != DefaultAckTimeout || holdCap(b.AckTimeout) != 75*time.Second {
+		t.Fatalf("holdCap(%s) = %s, want 75s", b.AckTimeout, holdCap(b.AckTimeout))
+	}
+	clock := &fakeClock{}
+	b.Now = clock.now
+	l := b.line(printer.Target())
+	l.slot <- struct{}{} // another job holds the line...
+	l.pmu.Lock()
+	l.pauseFrom = clock.now() // ...and is in the bridge's pause
+	l.pmu.Unlock()
+
+	claimed := clock.now()
+	type res struct {
+		held bool
+		err  error
+	}
+	got := make(chan res, 1)
+	go func() {
+		held, err := b.takeSlot(context.Background(), l, claimed)
+		got <- res{held, err}
+	}()
+	time.Sleep(holdTick)            // let the waiter start counting before time moves
+	clock.advance(74 * time.Second) // all pause: under HoldLimit's count, under the cap
+	select {
+	case r := <-got:
+		t.Fatalf("handed back at 74 s of pause: %+v", r)
+	case <-time.After(3 * holdTick):
+	}
+	clock.advance(2 * time.Second) // 76 s since the claim
+	select {
+	case r := <-got:
+		if r.held || r.err != nil {
+			t.Fatalf("want handed back (not held, no error) past holdCap, got %+v", r)
+		}
+	case <-time.After(5 * holdTick):
+		t.Fatal("not handed back 76 s after the claim")
+	}
+}
