@@ -247,8 +247,8 @@ func EncodeJob(src image.Image, opts Options) (*Job, error) {
 
 // WithoutInit returns a copy of the job whose image does not start with ESC @.
 //
-// The daemon sends ESC @ only on the first job after a (re)start, a failed send
-// or a close-off. On a job that follows another, a reset that reaches a printer
+// The daemon sends ESC @ only on a job that does not follow another closely
+// (after a start, a failed send, a close-off or an idle spell). On a job that follows another, a reset that reaches a printer
 // still working through the previous job can (likely) throw away its pending
 // feed and cut, and the two come out joined (Ariash, 26 Dec 2026: 12 of 45
 // ticket+receipt pairs). Offsets are shifted, so Recovery on the copy is

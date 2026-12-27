@@ -29,7 +29,8 @@
 //     one's end stalled 0.52% of the time (16/3105), ~5x the 0.11% after a
 //     longer gap (usually a receipt right behind its kitchen ticket).
 //   - ESC @ goes only at the start of the first job after the daemon starts,
-//     a failed send or a close-off (printerLine.ready). On every other job a
+//     a half-taken send, a close-off, or InitAfterIdle (30 s) of the line
+//     sitting idle (printerLine.ready). On every other job a
 //     reset arriving while the printer still works through the previous one
 //     can drop that job's feed and cut, joining it to this one.
 //   - An artifact whose width is not the printer's widthDots acks
@@ -91,10 +92,30 @@ const (
 )
 
 // HoldLimit is how long a job waits, from its claim, for its printer to finish
-// the job before it (whose last bytes may still be draining into a paused
-// printer). Past it the job acks retryable `offline` with zero bytes and the
-// server re-queues it, rather than sitting on a lease.
+// the jobs before it (whose last bytes may still be draining into a paused
+// printer), not counting the bridge's own pauses between jobs. Past it the job
+// acks retryable `offline` with zero bytes and the server re-queues it, rather
+// than sitting on a lease.
 const HoldLimit = 40 * time.Second
+
+// HoldLimit counts only time the line is busy with a printer, never the
+// bridge's own pause between jobs (printerLine.paused): a burst of queued jobs
+// behind long pauses is not handed back `offline`, spending server attempts,
+// just for waiting its turn. HoldCap still bounds the whole wait from the
+// claim, as a share of the job's ack budget, so a job that does get the slot
+// late keeps time to settle, send and be acked before DefaultAckTimeout.
+func holdCap(ackTimeout time.Duration) time.Duration { return ackTimeout * 3 / 4 }
+
+// holdTick is how often a job waiting for its printer's slot re-checks the
+// hold limit.
+const holdTick = 100 * time.Millisecond
+
+// InitAfterIdle: a job that starts this long after the previous job's pause
+// ended is not back-to-back, so it carries ESC @ again (printerLine.ready).
+// The printer has long finished, so the reset cannot cost anything, and it
+// clears whatever state an idle printer has picked up (a power cycle, another
+// sender, the sweep's identity query).
+const InitAfterIdle = 30 * time.Second
 
 // MinJobGap is the least time between the end of one job on a printer (its
 // print confirmed or, failing that, its fallback pause over) and the start of
@@ -195,11 +216,16 @@ type printerLine struct {
 	// would starve the receipts of a working one.
 	down bool
 	// ready is set once a job has gone through whole since the daemon
-	// started, and cleared by any failed send and by a close-off. While it is
-	// set a job goes WITHOUT its leading ESC @ (escpos.Job.WithoutInit): a
+	// started, and cleared by a send that got bytes through and failed, by a
+	// zero-byte failure outside the back-to-back window, and by a close-off.
+	// While it is set, and the job is back-to-back (backToBack), it goes WITHOUT its leading ESC @ (escpos.Job.WithoutInit): a
 	// reset that reaches a printer still busy with the previous job can drop
 	// that job's feed and cut, joining it to the next (Ariash, 26 Dec 2026).
 	ready bool
+	// pmu guards the pause accounting, read by jobs waiting for the slot.
+	pmu       sync.Mutex
+	paused    time.Duration // total time spent in settle
+	pauseFrom time.Time     // start of the settle in progress, or zero
 	// misses counts tcp:// status requests in a row with no answer. At
 	// StatusMissLimit the printer goes quiet: jobs skip the request and take
 	// the fallback pause, and every StatusReprobeJobs-th job, or the first
@@ -401,28 +427,35 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // because it plainly is there, but without an identity.
 func (b *Bridge) sweepAroundPrints(ctx context.Context) ([]api.DiscoveredPrinter, error) {
 	return discover.Sweep(ctx, discover.Options{
-		Dial: func(ctx context.Context, address string) error {
-			release, ok := b.tryLine("tcp://" + address)
-			if !ok {
-				return nil
-			}
-			defer release()
-			d := net.Dialer{Timeout: discover.DialTimeout}
-			conn, err := d.DialContext(ctx, "tcp", address)
-			if err != nil {
-				return err
-			}
-			return conn.Close()
-		},
-		Probe: func(target string, cmd []byte) ([]byte, error) {
-			release, ok := b.tryLine(target)
-			if !ok {
-				return nil, nil
-			}
-			defer release()
-			return transport.Query(target, cmd)
-		},
+		Dial:  b.sweepDial,
+		Probe: b.sweepProbe,
 	})
+}
+
+// sweepDial is the sweep's TCP connect, skipped (and reported as answering)
+// while the printer is busy or inside the pause after its last job.
+func (b *Bridge) sweepDial(ctx context.Context, address string) error {
+	release, ok := b.tryLine("tcp://" + address)
+	if !ok {
+		return nil
+	}
+	defer release()
+	d := net.Dialer{Timeout: discover.DialTimeout}
+	conn, err := d.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+// sweepProbe is the sweep's `GS I` query, skipped the same way as sweepDial.
+func (b *Bridge) sweepProbe(target string, cmd []byte) ([]byte, error) {
+	release, ok := b.tryLine(target)
+	if !ok {
+		return nil, nil
+	}
+	defer release()
+	return b.Probe(target, cmd)
 }
 
 // SweepNow runs a sweep immediately, ignoring SweepInterval. It is what SIGUSR1
@@ -925,14 +958,65 @@ func (b *Bridge) line(target string) *printerLine {
 	return l
 }
 
-// tryLine takes a printer's slot only if it is free.
+// tryLine takes a printer's slot only if it is free and the pause after its
+// last job is over (busyUntil is read under the slot).
 func (b *Bridge) tryLine(target string) (func(), bool) {
 	l := b.line(target)
 	select {
 	case l.slot <- struct{}{}:
+		if b.now().Before(l.busyUntil) {
+			<-l.slot
+			return nil, false
+		}
 		return func() { <-l.slot }, true
 	default:
 		return nil, false
+	}
+}
+
+// pausedTotal is the time l has spent in the bridge's own pause between jobs,
+// up to now.
+func (l *printerLine) pausedTotal(now time.Time) time.Duration {
+	l.pmu.Lock()
+	defer l.pmu.Unlock()
+	p := l.paused
+	if !l.pauseFrom.IsZero() {
+		p += now.Sub(l.pauseFrom)
+	}
+	return p
+}
+
+// backToBack says whether a job starting now follows the previous one closely
+// enough that ESC @ must be left out. Call with the slot held.
+func (b *Bridge) backToBack(l *printerLine) bool {
+	return b.now().Sub(l.busyUntil) < InitAfterIdle
+}
+
+// takeSlot waits for l's slot. The wait is given up when the time not spent
+// in the bridge's own pause passes HoldLimit, or the whole wait from the claim
+// passes holdCap, or ctx ends.
+func (b *Bridge) takeSlot(ctx context.Context, l *printerLine, claimed time.Time) (held bool, err error) {
+	select {
+	case l.slot <- struct{}{}:
+		return true, nil
+	default:
+	}
+	pausedAt := l.pausedTotal(b.now())
+	tick := time.NewTicker(holdTick)
+	defer tick.Stop()
+	for {
+		select {
+		case l.slot <- struct{}{}:
+			return true, nil
+		case <-tick.C:
+			now := b.now()
+			waited := now.Sub(claimed)
+			if waited-(l.pausedTotal(now)-pausedAt) > HoldLimit || waited > holdCap(b.AckTimeout) {
+				return false, nil
+			}
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
 	}
 }
 
@@ -942,17 +1026,17 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 	target := printer.Target()
 	l := b.line(target)
 	// Wait for the job before this one to be wholly off our socket (a paused
-	// printer is still taking it). Past HoldLimit, hand the job back.
-	hold := time.NewTimer(HoldLimit - b.now().Sub(claimed))
-	select {
-	case l.slot <- struct{}{}:
-		hold.Stop()
-	case <-hold.C:
-		detail := fmt.Sprintf("held back %s: %s was still taking the previous job; nothing of this one was sent", HoldLimit, printer.Name)
+	// printer is still taking it). Past HoldLimit of time the printer itself
+	// kept the line (the bridge's pauses between jobs do not count), or
+	// holdCap in all, hand the job back.
+	held, herr := b.takeSlot(ctx, l, claimed)
+	if herr != nil {
+		return jobOutcome{noAck: true, err: fmt.Errorf("printer %s stayed busy with an earlier send: %w", printer.Name, herr)}
+	}
+	if !held {
+		detail := fmt.Sprintf("held back: %s was still taking earlier jobs (%s of its own time, or %s in all); nothing of this one was sent",
+			printer.Name, HoldLimit, holdCap(b.AckTimeout))
 		return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true, detail: detail, err: errors.New(detail)}
-	case <-ctx.Done():
-		hold.Stop()
-		return jobOutcome{noAck: true, err: fmt.Errorf("printer %s stayed busy with an earlier send: %w", printer.Name, ctx.Err())}
 	}
 	defer func() { <-l.slot }()
 	isTCP := strings.HasPrefix(target, "tcp://")
@@ -1012,7 +1096,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 	full, sent := enc, enc
 	s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte {
 		sent = full
-		if l.ready {
+		if l.ready && b.backToBack(l) {
 			sent = full.WithoutInit()
 		}
 		return [][]byte{sent.Image, sent.Trailer}
@@ -1079,7 +1163,7 @@ func (b *Bridge) markDone(name, what string, l *printerLine, s transport.Sent, r
 		// nothing about the paper.
 		rest := max(0, wait-s.Waited)
 		l.busyUntil = now.Add(rest + MinJobGap)
-		b.logf("printer %s: %s finished printing (status answered %d ms after its last byte); next job in %s",
+		b.logf("printer %s: %s taken whole (status answered %d ms after its last byte; that says the printer has the data, not that it has printed); next job in %s",
 			name, what, s.Waited.Milliseconds(), rest+MinJobGap)
 	case s.Done == transport.DoneNoReply || s.Done == transport.DoneClosed:
 		// The pause counts from the last byte acknowledged, so the time
@@ -1098,10 +1182,19 @@ func (b *Bridge) markDone(name, what string, l *printerLine, s transport.Sent, r
 
 // settle waits until the printer's previous job should be off the head.
 func (b *Bridge) settle(ctx context.Context, l *printerLine) error {
-	if d := l.busyUntil.Sub(b.now()); d > 0 {
-		return b.Wait(ctx, d)
+	d := l.busyUntil.Sub(b.now())
+	if d <= 0 {
+		return ctx.Err()
 	}
-	return ctx.Err()
+	l.pmu.Lock()
+	l.pauseFrom = b.now()
+	l.pmu.Unlock()
+	err := b.Wait(ctx, d)
+	l.pmu.Lock()
+	l.paused += b.now().Sub(l.pauseFrom)
+	l.pauseFrom = time.Time{}
+	l.pmu.Unlock()
+	return err
 }
 
 // sendRetrying sends, and retries only a send that reached the printer with
@@ -1115,9 +1208,11 @@ func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLi
 			return transport.Sent{}, err
 		}
 		s, err := b.Send(ctx, target, doneWait, parts()...)
-		if err != nil {
-			// Whatever the printer went through (a reboot, a half-taken job),
-			// the next thing sent to it starts with ESC @.
+		if err != nil && (s.Bytes > 0 || !b.backToBack(l)) {
+			// A half-taken job: the next thing sent starts with ESC @. A send
+			// that reached nothing right behind the previous job keeps ready,
+			// so its retry does not carry a reset into a printer that may
+			// still be working; past InitAfterIdle the retry gets one anyway.
 			l.ready = false
 		}
 		if err == nil || s.Bytes > 0 {

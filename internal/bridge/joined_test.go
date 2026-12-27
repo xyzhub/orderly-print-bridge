@@ -2,7 +2,10 @@ package bridge
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,9 +87,10 @@ func TestEscInitOnlyOnTheFirstJob(t *testing.T) {
 	assertPrintedWhole(t, srv, "c", len(s)-len(escInit))
 }
 
-// A send that reached the printer with zero bytes (it may have rebooted)
-// means the retry, and the job after it, starts from ESC @ again.
-func TestEscInitReturnsAfterAFailedSend(t *testing.T) {
+// A send that reached the printer with zero bytes right behind the previous
+// job keeps leaving ESC @ out on its retry: the printer may still be working
+// on that job, and a reset then is what joins two jobs.
+func TestZeroByteRetryBehindAJobCarriesNoReset(t *testing.T) {
 	fp := newFakePrinter(t)
 	srv := apitest.New(t)
 	printer := tcpPrinter("")
@@ -103,8 +107,128 @@ func TestEscInitReturnsAfterAFailedSend(t *testing.T) {
 	b.WaitForPrinters()
 
 	s := streamFor(t, png, printer)
-	assertStream(t, fp.bytes(), cat(s, gsR1, s, gsR1, noInit(t, s), gsR1))
-	assertPrintedWhole(t, srv, "b", len(s))
+	assertStream(t, fp.bytes(), cat(s, gsR1, noInit(t, s), gsR1, noInit(t, s), gsR1))
+	assertPrintedWhole(t, srv, "b", len(s)-len(escInit))
+}
+
+// ready expires: a job that starts InitAfterIdle or more after the previous
+// job's pause ended is not back-to-back and carries ESC @ again; one just
+// inside it does not.
+func TestEscInitReturnsAfterTheLineWasIdle(t *testing.T) {
+	fp := newFakePrinter(t)
+	srv := apitest.New(t)
+	printer := tcpPrinter("")
+	b := newBridge(t, srv, printer)
+	clock := &fakeClock{}
+	b.Now = clock.now
+	b.Wait = func(ctx context.Context, d time.Duration) error { clock.advance(d); return ctx.Err() }
+
+	png := makePNG(t, 576, 20)
+	run := func(id string) {
+		srv.Enqueue(api.Job{ID: id, Kind: api.KindReceipt, Printer: &printer, Dots: 576}, png)
+		_ = b.Tick(context.Background())
+		b.WaitForPrinters()
+	}
+	l := b.line(printer.Target())
+	run("first")
+	clock.advance(l.busyUntil.Sub(clock.now()) + InitAfterIdle - time.Second)
+	run("close") // 29 s idle: still back-to-back
+	clock.advance(l.busyUntil.Sub(clock.now()) + InitAfterIdle)
+	run("idle") // 30 s idle: the reset again
+
+	s := streamFor(t, png, printer)
+	assertStream(t, fp.bytes(), cat(s, gsR1, noInit(t, s), gsR1, s, gsR1))
+}
+
+// The sweep neither dials nor asks `GS I` a printer inside the pause after its
+// last job: a connection then is a connection the printer serves mid-print.
+func TestSweepKeepsOutOfThePauseAfterAJob(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			c.Close()
+		}
+	}()
+	srv := apitest.New(t)
+	b := newBridge(t, srv)
+	var probes int
+	b.Probe = func(string, []byte) ([]byte, error) { probes++; return nil, nil }
+	addr := ln.Addr().String()
+	l := b.line("tcp://" + addr)
+	l.busyUntil = time.Now().Add(time.Minute)
+
+	if err := b.sweepDial(context.Background(), addr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.sweepProbe("tcp://"+addr, []byte{0x1d, 0x49, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if accepted.Load() != 0 || probes != 0 {
+		t.Fatalf("inside the pause the sweep must not dial (%d) or probe (%d)", accepted.Load(), probes)
+	}
+
+	l.busyUntil = time.Time{}
+	if err := b.sweepDial(context.Background(), addr); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = b.sweepProbe("tcp://"+addr, []byte{0x1d, 0x49, 0x01})
+	deadline := time.Now().Add(2 * time.Second)
+	for accepted.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if accepted.Load() != 1 || probes != 1 {
+		t.Fatalf("after the pause the sweep dials and probes as before; got %d dial(s), %d probe(s)", accepted.Load(), probes)
+	}
+}
+
+// A burst of 12 jobs on one printer, each with the production 6 s pause, all
+// claimed at once: the later ones wait up to ~95 s from their claim, far over
+// HoldLimit, but nearly all of it is the bridge's own pause, so none is handed
+// back `offline` (each hand-back spends one of the server's attempts). The ack
+// budget is raised so holdCap (3/4 of it) does not cut in.
+func TestBurstBehindPausesIsNotHandedBack(t *testing.T) {
+	newFakePrinter(t) // answers GS r 1 at once
+	srv := apitest.New(t)
+	printer := tcpPrinter("")
+	b := newBridge(t, srv, printer)
+	b.DonePauseMin = DonePauseMin
+	b.AckTimeout = 10 * time.Minute
+	clock := &fakeClock{}
+	b.Now = clock.now
+	b.Wait = func(ctx context.Context, d time.Duration) error { clock.advance(d); return ctx.Err() }
+	oldDetach := DetachAfter
+	DetachAfter = 10 * time.Millisecond
+	t.Cleanup(func() { DetachAfter = oldDetach })
+
+	const n = 12
+	png := makePNG(t, 576, 60)
+	for i := range n {
+		srv.Enqueue(api.Job{ID: fmt.Sprintf("j%02d", i), Kind: api.KindReceipt, Printer: &printer, Dots: 576}, png)
+	}
+	for range n {
+		_ = b.Tick(context.Background())
+	}
+	b.WaitForPrinters()
+
+	if total := clock.off; total < 8*time.Second*(n-1) {
+		t.Fatalf("the burst should span ~%s of bridge pauses, spanned %s", 8500*time.Millisecond*(n-1), total)
+	}
+	for i := range n {
+		if a := ackFor(t, srv, fmt.Sprintf("j%02d", i)); a.Status != api.StatusPrinted {
+			t.Fatalf("job %d: want printed, got %+v", i, a)
+		}
+	}
 }
 
 // A partial write on a job sent without ESC @ is closed off against the bytes

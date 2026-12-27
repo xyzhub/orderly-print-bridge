@@ -164,7 +164,7 @@ func TestStatusAnswerEndsTheJobWithoutTheLongPause(t *testing.T) {
 	assertStream(t, fake.stream(t, 1), cat(noInit(t, s2), gsR1))
 	assertPrintedWhole(t, srv, "kitchen", len(s1))
 	assertPrintedWhole(t, srv, "receipt", len(s2)-len(escInit))
-	if !strings.Contains(log, "finished printing (status answered") {
+	if !strings.Contains(log, "taken whole (status answered") {
 		t.Fatalf("the log must say the print was confirmed:\n%s", log)
 	}
 }
@@ -402,7 +402,9 @@ func TestQuietPrinterIsAskedAgainAfterTenMinutes(t *testing.T) {
 	_ = b.Tick(context.Background())
 
 	s := streamFor(t, png, printer)
-	assertStream(t, fp.bytes(), cat(s, noInit(t, s), gsR1, noInit(t, s), gsR1))
+	// "asked" comes 10 minutes after the last job, so it carries ESC @ again
+	// (InitAfterIdle); "back" follows it closely and does not.
+	assertStream(t, fp.bytes(), cat(s, s, gsR1, noInit(t, s), gsR1))
 	if l.quiet || !strings.Contains(strings.Join(lines, "\n"), "answers the status request again") {
 		t.Fatalf("an answer on the re-ask must end the quiet state and be logged (quiet=%v):\n%s", l.quiet, strings.Join(lines, "\n"))
 	}
