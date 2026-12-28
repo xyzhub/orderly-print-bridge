@@ -28,6 +28,16 @@
 //     a re-ask every StatusReprobeJobs jobs or StatusReprobeEvery). At Ariash a job dialled within 5 s of the previous
 //     one's end stalled 0.52% of the time (16/3105), ~5x the 0.11% after a
 //     longer gap (usually a receipt right behind its kitchen ticket).
+//   - A zero-byte connection attempt that fails right behind a finished job
+//     on a tcp:// printer (inside InitAfterIdle) means the printer was still
+//     busy with that job, and its tail (the feed and the cut) was likely lost
+//     when the bridge closed that job's connection (Ariash Diyar, 1.2.3: every
+//     joined ticket+receipt pair had its receipt end 19 s after the ticket, one
+//     8 s dial timeout plus the 1 s retry wait over the normal 10 s). So the
+//     printer is marked (printerLine.recut) and its next send starts with the
+//     job's own feed and cut before anything else. The cost when the cut did
+//     happen is one short blank slip. Never on the first job after a start or
+//     an idle spell without such a failed attempt.
 //   - ESC @ goes only at the start of the first job after the daemon starts,
 //     a half-taken send, a close-off, or InitAfterIdle (30 s) of the line
 //     sitting idle (printerLine.ready). On every other job a
@@ -222,6 +232,13 @@ type printerLine struct {
 	// reset that reaches a printer still busy with the previous job can drop
 	// that job's feed and cut, joining it to the next (Ariash, 26 Dec 2026).
 	ready bool
+	// recut is set when a zero-byte attempt failed right behind a finished
+	// job (inside InitAfterIdle of its end) on a tcp:// printer: the printer
+	// was still busy with that job, whose feed and cut were likely lost. The
+	// next send to the printer starts with the job's own feed and cut (the
+	// printer's cutMode). It is cleared once that prefix, or a close-off
+	// (which carries its own cut), has reached the printer whole.
+	recut bool
 	// pmu guards the pause accounting, read by jobs waiting for the slot.
 	pmu       sync.Mutex
 	paused    time.Duration // total time spent in settle
@@ -1078,7 +1095,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		// The dial-retry budget counts from here, after the settle, so a
 		// long pause behind the previous job does not eat the retries.
 		rec := l.recovery
-		s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte { return [][]byte{rec} })
+		s, err := b.sendRetrying(sendCtx, b.now(), printer.Name, l, target, answerWait(probe, wait), func() [][]byte { return [][]byte{rec} })
 		n := s.Bytes
 		if err != nil {
 			// What the printer acknowledged is done; only the rest stays owed
@@ -1097,6 +1114,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 			printer.Name, n)
 		l.recovery = nil
 		l.ready = false // the next job starts from ESC @
+		l.recut = false // the close-off carried its own feed and cut
 		b.markDone(printer.Name, "the close-off", l, s, 0, wait, MinJobGap, isTCP && !probe)
 		if err := b.settle(ctx, l); err != nil {
 			return jobOutcome{noAck: true, err: err}
@@ -1110,18 +1128,42 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 	// attempt (a zero-byte failure past InitAfterIdle clears l.ready, and a
 	// retry can itself pass InitAfterIdle, so the retry may carry the reset),
 	// and sent is the variant that went, so a partial write is closed off
-	// against the bytes it really sent.
+	// against the bytes it really sent. A printer owed a re-cut (l.recut)
+	// gets the job's own feed and cut first, as a separate part; its bytes are
+	// not the job's, so they are taken off the count before anything else.
 	full, sent := enc, enc
-	s, err := b.sendRetrying(sendCtx, b.now(), l, target, answerWait(probe, wait), func() [][]byte {
+	var prefix []byte
+	s, err := b.sendRetrying(sendCtx, b.now(), printer.Name, l, target, answerWait(probe, wait), func() [][]byte {
 		sent = full
 		if l.ready && b.backToBack(l) {
 			sent = full.WithoutInit()
+		}
+		prefix = nil
+		if l.recut {
+			prefix = full.Trailer
+			return [][]byte{prefix, sent.Image, sent.Trailer}
 		}
 		return [][]byte{sent.Image, sent.Trailer}
 	})
 	enc = sent
 	n := s.Bytes
+	if len(prefix) > 0 && n >= len(prefix) {
+		l.recut = false
+		b.logf("printer %s: sent a feed and cut ahead of this job (%d byte(s)), because a connection attempt failed right behind the previous job and its cut may have been lost",
+			printer.Name, len(prefix))
+	}
 	if err != nil {
+		if n > 0 && n <= len(prefix) {
+			// Only the re-cut reached the printer, none of this job: nothing
+			// printed, so it is retryable with zero bytes, like a close-off
+			// that did not get through. A re-cut not taken whole stays owed.
+			detail := fmt.Sprintf("held back: %s took %d of the %d feed-and-cut byte(s) sent ahead of this job and nothing of the job: %v",
+				printer.Name, n, len(prefix), err)
+			return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true, detail: truncate(detail), err: errors.New(detail)}
+		}
+		if n > 0 {
+			n -= len(prefix) // the job's own bytes; the re-cut went whole
+		}
 		if n > 0 {
 			// TERMINAL. Paper moved; a retry prints a second copy. The server
 			// re-derives this from bytesWritten too (ack.ts rule 2). Recorded
@@ -1142,6 +1184,7 @@ func (b *Bridge) deliver(ctx context.Context, printer api.Printer, enc *escpos.J
 		return jobOutcome{bytes: 0, reason: api.FailOffline, retryable: true,
 			detail: truncate(err.Error()), err: err}
 	}
+	n -= len(prefix)
 	l.ready = true
 	b.markDone(printer.Name, fmt.Sprintf("a %d-row job", enc.Rows), l, s, enc.Rows, wait,
 		max(MinJobGap, printSettle+time.Duration(enc.Rows)*time.Second/PrintRowsPerSecond), isTCP && !probe)
@@ -1220,12 +1263,20 @@ func (b *Bridge) settle(ctx context.Context, l *printerLine) error {
 // caller passes the time after its settle, so the pause behind the previous
 // job does not eat the budget) — and
 // not at all while the printer is marked down (printerLine.down).
-func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLine, target string, doneWait time.Duration, parts func() [][]byte) (transport.Sent, error) {
+//
+// A zero-byte failure right behind a finished job on a tcp:// printer marks
+// the printer owed a re-cut (printerLine.recut). backToBack is read before the
+// attempt: the attempt itself can take a whole dial timeout.
+func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, name string, l *printerLine, target string, doneWait time.Duration, parts func() [][]byte) (transport.Sent, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return transport.Sent{}, err
 		}
+		behind := b.backToBack(l)
 		s, err := b.Send(ctx, target, doneWait, parts()...)
+		if err != nil && s.Bytes == 0 && behind && l.recovery == nil && strings.HasPrefix(target, "tcp://") {
+			l.recut = true
+		}
 		if err != nil && (s.Bytes > 0 || !b.backToBack(l)) {
 			// A half-taken job: the next thing sent starts with ESC @. A send
 			// that reached nothing right behind the previous job keeps ready,
@@ -1246,6 +1297,7 @@ func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, l *printerLi
 			l.down = true
 			return s, err
 		}
+		b.logf("printer %s: connection attempt %d reached nothing (%v); retrying in %s", name, attempt+1, err, wait)
 		if werr := b.Wait(ctx, wait); werr != nil {
 			return transport.Sent{}, err
 		}

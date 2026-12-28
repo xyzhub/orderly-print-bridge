@@ -89,7 +89,8 @@ func TestEscInitOnlyOnTheFirstJob(t *testing.T) {
 
 // A send that reached the printer with zero bytes right behind the previous
 // job keeps leaving ESC @ out on its retry: the printer may still be working
-// on that job, and a reset then is what joins two jobs.
+// on that job, and a reset then is what joins two jobs. The retry starts with
+// the re-cut instead (printerLine.recut; recut_test.go).
 func TestZeroByteRetryBehindAJobCarriesNoReset(t *testing.T) {
 	fp := newFakePrinter(t)
 	srv := apitest.New(t)
@@ -107,7 +108,7 @@ func TestZeroByteRetryBehindAJobCarriesNoReset(t *testing.T) {
 	b.WaitForPrinters()
 
 	s := streamFor(t, png, printer)
-	assertStream(t, fp.bytes(), cat(s, gsR1, noInit(t, s), gsR1, noInit(t, s), gsR1))
+	assertStream(t, fp.bytes(), cat(s, gsR1, trailerFor(""), noInit(t, s), gsR1, noInit(t, s), gsR1))
 	assertPrintedWhole(t, srv, "b", len(s)-len(escInit))
 }
 

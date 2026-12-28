@@ -61,7 +61,7 @@ fetches are published by this repo's `release.yml`.)
 By hand, from the release:
 
 ```bash
-TAG=v1.2.3
+TAG=v1.2.4
 ARCH=amd64                                   # or arm64
 BASE=https://github.com/xyzhub/orderly-print-bridge/releases/download/$TAG
 curl -fsSLO $BASE/orderly-print-bridge-linux-$ARCH
@@ -392,6 +392,17 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   after 1, 2, 4, 8 s, within 20 s counted from the end of that wait, before acking `offline`; after that the
   printer is marked down and gets one attempt per job until a send gets
   through, so a dead kitchen printer cannot starve the receipts.
+- **A failed connection right behind a job means that job's cut may be lost,
+  so the next send starts with a feed and cut.** At Ariash Diyar (1.2.3)
+  every kitchen ticket that came out joined to its receipt had one failed
+  connection attempt in between (the receipt ended 19 s after the ticket, not
+  10 s): the printer was still busy with the ticket, whose feed and cut were
+  lost. So when a zero-byte attempt fails on a `tcp://` printer within 30 s of
+  the previous job's pause ending, the printer's next send begins with the
+  4-line feed and its own cut (`cutMode`), then the job. **Cost: when the cut
+  did happen, a short blank slip.** Never on the first job after the daemon
+  starts or after an idle spell, unless such an attempt failed. The retry and
+  the re-cut are each logged in one line.
 - **An artifact whose width ≠ the printer's `widthDots` acks
   `failed{render_failed}` and prints nothing.** It is never resampled.
 - **A welcome slip is never sent blind.** Port 9100 is JetDirect, so the first
