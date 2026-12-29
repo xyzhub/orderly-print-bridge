@@ -43,6 +43,23 @@ var StallTimeout = 45 * time.Second
 // taken anything.
 const progressTick = 200 * time.Millisecond
 
+// InFlightCap is the most bytes a tcp:// send lets sit unacknowledged by the
+// printer before it holds the next piece. A whole ticket is one raster of tens
+// of KB; written as fast as the LAN allows, it overruns a small printer
+// buffer, the printer closes its receive window, and the kernel's persist /
+// retransmit backoff (0.2, 0.4, 0.8, 1.6, 3.2 s) leaves the head standing
+// still for seconds mid-ticket. Feeding it a few KB at a time keeps it inside
+// what it can take. Applies only where unacked works (Linux).
+const InFlightCap = 4096
+
+// PieceSize is the most a paced send hands the kernel in one write: one full
+// Ethernet TCP segment, so pacing never makes runt segments.
+const PieceSize = 1460
+
+// pacePoll is how often a paced send re-checks the printer's acknowledgements
+// while it is over InFlightCap.
+const pacePoll = 3 * time.Millisecond
+
 // Dial opens the TCP connection to a printer. A var so a test can put a fake
 // printer behind it.
 var Dial = func(hostPort string, timeout time.Duration) (net.Conn, error) {
@@ -242,10 +259,32 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 
 	for i, p := range parts {
 		for len(p) > 0 {
+			// Pacing: hold the next piece until the printer has acknowledged
+			// enough that no more than InFlightCap bytes are outstanding. Where
+			// the kernel cannot say (not Linux), the rest of the part goes in
+			// one write, as before pacing existed.
+			chunk := p
+			if q, ok := unacked(conn); ok {
+				for ok && q > InFlightCap {
+					if err := sockErr(conn); err != nil {
+						return giveUp(fmt.Errorf("part %d of %d (%d of %d bytes accepted by this box): %w",
+							i+1, len(parts), sent, total(parts), err))
+					}
+					if err := progress(); err != nil {
+						return giveUp(fmt.Errorf("part %d of %d (%d of %d bytes accepted by this box): %w",
+							i+1, len(parts), sent, total(parts), err))
+					}
+					time.Sleep(pacePoll)
+					q, ok = unacked(conn)
+				}
+				if ok && len(chunk) > PieceSize {
+					chunk = chunk[:PieceSize]
+				}
+			}
 			if err := conn.SetWriteDeadline(time.Now().Add(progressTick)); err != nil {
 				return giveUp(fmt.Errorf("set write deadline: %w", err))
 			}
-			n, werr := conn.Write(p)
+			n, werr := conn.Write(chunk)
 			sent += n
 			p = p[n:]
 			if werr != nil {
