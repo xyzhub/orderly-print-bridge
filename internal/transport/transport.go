@@ -136,6 +136,91 @@ type Sent struct {
 	// Waited is the time from the printer acknowledging the job's last byte to
 	// its answer, or to giving up on one.
 	Waited time.Duration
+	// Stats measures how the delivery went, for the log; set only on a
+	// tcp:// send that connected. It never changes what is sent.
+	Stats SendStats
+}
+
+// SendStats measures one tcp:// delivery, so a printer that stands still
+// mid-ticket can be told apart from one that is slow throughout, and a window
+// stall from a retransmit. Measurement only: nothing here feeds back into the
+// send.
+type SendStats struct {
+	// Connected is true once the connection to the printer was made; the
+	// rest is meaningful only then.
+	Connected bool
+	// Took is from the connection being made to the last job byte
+	// acknowledged (or to giving up), before any status wait.
+	Took time.Duration
+	// Bytes is the job's bytes this box's kernel accepted; Total is the job's
+	// size. Sent.Bytes is what the printer acknowledged.
+	Bytes, Total int
+	// LongestNoAck is the longest the printer went without acknowledging
+	// anything new, and NoAckAt the acknowledged byte offset it sat at. The
+	// resolution is the send's own checks (20 ms while draining, up to
+	// progressTick while a write is blocked). Where unacked is unavailable
+	// (not Linux) it measures this box's kernel taking bytes instead.
+	LongestNoAck time.Duration
+	NoAckAt      int
+	// GapsOver1s counts the times the printer went more than LongGap
+	// without acknowledging anything new.
+	GapsOver1s int
+	// Info holds the kernel's TCP counters (Linux TCP_INFO), when available.
+	Info TCPInfo
+}
+
+// TCPInfo is the part of Linux TCP_INFO the log carries. A field the kernel
+// did not report is -1.
+type TCPInfo struct {
+	OK bool
+	// Retrans is the connection's total retransmitted segments.
+	Retrans int
+	// RwndLimited is how long sending was held back by the printer's receive
+	// window; Busy is how long there was data to send at all.
+	RwndLimited, Busy time.Duration
+	// PeerWndMin is the smallest receive window the printer advertised at
+	// the send's checks (0 = it closed its window); MSS the segment size.
+	PeerWndMin, MSS int
+	// MaxBackoff is the highest retransmit / persist backoff seen at the
+	// checks (each step doubles the wait: 0.2, 0.4, 0.8 s ...).
+	MaxBackoff int
+	// SilenceFromPrinter is the longest the printer sent nothing at all, not
+	// even a bare ACK (peak tcpi_last_ack_recv at the checks). A printer that
+	// holds its window shut still answers window probes, so this stays well
+	// under LongestNoAck; on a silent wire it runs the whole gap.
+	SilenceFromPrinter time.Duration
+	// MaxProbes is the most window probes in a row the printer left
+	// unanswered (tcpi_probes); MaxRTOInARow the most retransmit timeouts in
+	// a row (tcpi_retransmits). Both stay at 0-1 while the printer answers.
+	MaxProbes, MaxRTOInARow int
+}
+
+// LongGap is the no-ack gap SendStats.GapsOver1s counts.
+const LongGap = time.Second
+
+// String is the log form. It carries counts and times only, never job content.
+func (st SendStats) String() string {
+	out := fmt.Sprintf("took=%dms bytes=%d/%d longest_no_ack=%dms at_byte=%d gaps_over_1s=%d",
+		st.Took.Milliseconds(), st.Bytes, st.Total, st.LongestNoAck.Milliseconds(), st.NoAckAt, st.GapsOver1s)
+	if !st.Info.OK {
+		return out + " tcp_info=n/a"
+	}
+	i := st.Info
+	ms := func(d time.Duration) string {
+		if d < 0 {
+			return "n/a"
+		}
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	num := func(v int) string {
+		if v < 0 {
+			return "n/a"
+		}
+		return fmt.Sprint(v)
+	}
+	return out + fmt.Sprintf(" retrans=%s rwnd_limited=%s busy=%s peer_wnd_min=%s mss=%s max_backoff=%s silence_from_printer=%s max_probes=%s max_rto_in_a_row=%s",
+		num(i.Retrans), ms(i.RwndLimited), ms(i.Busy), num(i.PeerWndMin), num(i.MSS), num(i.MaxBackoff),
+		ms(i.SilenceFromPrinter), num(i.MaxProbes), num(i.MaxRTOInARow))
 }
 
 // SendConfirmed is SendContext that, on tcp://, after every job byte is
@@ -207,11 +292,18 @@ func writeParts(w interface {
 	return sent, nil
 }
 
+// drainSockErr is sockErr as the final drain calls it; a var so a test can
+// pin what the drain does when an error comes in after the last ACK.
+var drainSockErr = sockErr
+
 func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Duration) (Sent, error) {
 	conn, err := dialTCP(hostPort)
 	if err != nil {
 		return Sent{}, err
 	}
+	began := time.Now()
+	st := SendStats{Connected: true, Total: total(parts)}
+	var info tcpInfoSampler
 	sent := 0
 	acked := func() int {
 		if q, ok := unacked(conn); ok && q <= sent {
@@ -222,9 +314,25 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 	lastAcked, lastProgress := 0, time.Now()
 	// progress reports why to give up, or nil while the printer is still
 	// taking data (or has been silent for less than StallTimeout).
+	// noteGap records the gap since the last new acknowledgement; closed
+	// says the gap has just ended (counted once in GapsOver1s).
+	noteGap := func(now time.Time, closed bool) {
+		gap := now.Sub(lastProgress)
+		if gap > st.LongestNoAck {
+			st.LongestNoAck, st.NoAckAt = gap, lastAcked
+		}
+		if closed && gap > LongGap {
+			st.GapsOver1s++
+		}
+	}
 	progress := func() error {
+		info.sample(conn)
 		if a := acked(); a > lastAcked {
-			lastAcked, lastProgress = a, time.Now()
+			now := time.Now()
+			noteGap(now, true)
+			lastAcked, lastProgress = a, now
+		} else {
+			noteGap(time.Now(), false)
 		}
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("gave up with %d of %d bytes acknowledged by the printer: %w", lastAcked, total(parts), err)
@@ -234,10 +342,17 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 		}
 		return nil
 	}
+	measured := func() SendStats {
+		info.sample(conn)
+		st.Took, st.Bytes, st.Info = time.Since(began), sent, info.result()
+		return st
+	}
 	giveUp := func(err error) (Sent, error) {
 		n := acked()
+		noteGap(time.Now(), true) // the gap the send gave up in
+		ms := measured()
 		abort(conn)
-		return Sent{Bytes: n}, fmt.Errorf("write to printer %s: %w", hostPort, err)
+		return Sent{Bytes: n, Stats: ms}, fmt.Errorf("write to printer %s: %w", hostPort, err)
 	}
 
 	for i, p := range parts {
@@ -261,17 +376,31 @@ func sendTCP(ctx context.Context, hostPort string, parts [][]byte, wait time.Dur
 		}
 	}
 	// Every byte is with this box's kernel; wait until the printer has them
-	// all. A paused printer (a roll change) just takes longer here.
+	// all. A paused printer (a roll change) just takes longer here. A reset
+	// from the printer ends the wait at once (sockErr): nothing is blocked in
+	// a write here to report it, and the kernel's queue count is no guide
+	// after a reset.
 	for {
 		if q, ok := unacked(conn); !ok || q == 0 {
 			break
+		}
+		if err := drainSockErr(conn); err != nil {
+			// Re-read after the error: a printer that acknowledged the last
+			// byte and then reset between the two reads has the whole job.
+			if q, ok := unacked(conn); ok && q == 0 {
+				break
+			}
+			return giveUp(fmt.Errorf("the printer ended the connection with %d of %d bytes acknowledged by it: %w", acked(), total(parts), err))
 		}
 		if err := progress(); err != nil {
 			return giveUp(err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	out := Sent{Bytes: sent}
+	if a := acked(); a > lastAcked {
+		noteGap(time.Now(), true)
+	}
+	out := Sent{Bytes: sent, Stats: measured()}
 	if wait > 0 {
 		out.Done, out.Waited = awaitDone(ctx, conn, wait)
 	}

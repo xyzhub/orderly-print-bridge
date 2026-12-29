@@ -61,7 +61,7 @@ fetches are published by this repo's `release.yml`.)
 By hand, from the release:
 
 ```bash
-TAG=v1.2.4
+TAG=v1.2.5
 ARCH=amd64                                   # or arm64
 BASE=https://github.com/xyzhub/orderly-print-bridge/releases/download/$TAG
 curl -fsSLO $BASE/orderly-print-bridge-linux-$ARCH
@@ -423,6 +423,30 @@ the binary serves a setup page on `http://127.0.0.1:47831/` as a last resort.
   the server's limiter answered `429 too_many_failed_authentications` (#9).
 - **A discovered printer is never printed to.** The sweep below is a list a
   human reads; routing comes only from the server's assignment.
+
+### Reading the `tcp send:` log line
+
+Every tcp:// send that reached the printer logs one line (counts and times
+only, never job content), e.g.
+
+```
+printer Kitchen: tcp send: took=3902ms bytes=49159/49159 longest_no_ack=2981ms at_byte=27512 gaps_over_1s=1 retrans=0 rwnd_limited=3867ms busy=3888ms peer_wnd_min=0 mss=1448 max_backoff=3 silence_from_printer=1401ms max_probes=1 max_rto_in_a_row=0
+```
+
+`longest_no_ack` is the longest the printer acknowledged nothing new and
+`at_byte` the offset it sat at (20-200 ms resolution); `gaps_over_1s` counts
+gaps over a second. A visible pause on paper with a large gap reads one of
+three ways:
+
+| Case | What the line shows |
+|---|---|
+| **Window full**: the printer stopped taking data mid-job (its buffer is full while its head is busy or stopped), and the network is fine | `peer_wnd_min=0`, `rwnd_limited` close to `took`, `max_backoff` > 0, but `silence_from_printer` well under `longest_no_ack`, `max_probes` 0-1 and `max_rto_in_a_row=0`: it keeps answering window probes. |
+| **Wire silent**: nothing comes back from the printer (cable, switch, the printer's network side) | `silence_from_printer` about as long as `longest_no_ack`, with `max_rto_in_a_row` or `max_probes` 2 or more and `retrans` climbing. |
+| **Printer paused with the job in hand**: it had taken every byte before it paused | no long gap at all (`longest_no_ack` small, `gaps_over_1s=0`, `took` much shorter than the print) although the paper paused: the pause is inside the printer, after delivery. |
+
+`retrans` 0-1 is normal against a small printer buffer: one probe or segment
+resent while the window is shut is not a network fault.
+On systems other than Linux the kernel counters read `tcp_info=n/a`.
 
 ### Printer discovery
 
