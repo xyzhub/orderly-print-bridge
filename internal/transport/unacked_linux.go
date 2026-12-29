@@ -72,7 +72,10 @@ type tcpInfoSampler struct {
 // TCP_INFO offsets (struct tcp_info, include/uapi/linux/tcp.h). A kernel
 // that returns fewer bytes predates the field, which is then reported as -1.
 const (
+	tiRetransmits = 2   // u8 tcpi_retransmits (RTOs in a row)
+	tiProbes      = 3   // u8 tcpi_probes (unanswered probes)
 	tiBackoff     = 4   // u8 tcpi_backoff
+	tiLastAckRecv = 56  // u32 tcpi_last_ack_recv (ms since the last ACK)
 	tiSndMSS      = 16  // u32 tcpi_snd_mss
 	tiTotRetrans  = 100 // u32 tcpi_total_retrans
 	tiBusy        = 168 // u64 tcpi_busy_time (us), Linux 4.10
@@ -115,8 +118,11 @@ func (s *tcpInfoSampler) sample(conn net.Conn) {
 	if !s.seen {
 		s.seen, s.peerWndMin, s.info.MaxBackoff = true, -1, 0
 	}
-	if b := int(buf[tiBackoff]); b > s.info.MaxBackoff {
-		s.info.MaxBackoff = b
+	s.info.MaxBackoff = max(s.info.MaxBackoff, int(buf[tiBackoff]))
+	s.info.MaxProbes = max(s.info.MaxProbes, int(buf[tiProbes]))
+	s.info.MaxRTOInARow = max(s.info.MaxRTOInARow, int(buf[tiRetransmits]))
+	if q := time.Duration(u32(tiLastAckRecv)) * time.Millisecond; q > s.info.SilenceFromPrinter {
+		s.info.SilenceFromPrinter = q
 	}
 	if w := u32(tiSndWnd); w >= 0 && (s.peerWndMin < 0 || w < s.peerWndMin) {
 		s.peerWndMin = w
