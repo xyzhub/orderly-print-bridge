@@ -1,8 +1,10 @@
 package transport
 
 import (
+	"encoding/binary"
 	"net"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -57,4 +59,77 @@ func sockErr(conn net.Conn) error {
 		return nil
 	}
 	return syscall.Errno(v)
+}
+
+// tcpInfoSampler keeps the TCP_INFO counters a send logs. It only reads the
+// kernel's counters; it never sets anything on the socket.
+type tcpInfoSampler struct {
+	seen       bool
+	info       TCPInfo
+	peerWndMin int
+}
+
+// TCP_INFO offsets (struct tcp_info, include/uapi/linux/tcp.h). A kernel
+// that returns fewer bytes predates the field, which is then reported as -1.
+const (
+	tiBackoff     = 4   // u8 tcpi_backoff
+	tiSndMSS      = 16  // u32 tcpi_snd_mss
+	tiTotRetrans  = 100 // u32 tcpi_total_retrans
+	tiBusy        = 168 // u64 tcpi_busy_time (us), Linux 4.10
+	tiRwndLimited = 176 // u64 tcpi_rwnd_limited (us), Linux 4.10
+	tiSndWnd      = 228 // u32 tcpi_snd_wnd, Linux 5.4
+)
+
+func (s *tcpInfoSampler) sample(conn net.Conn) {
+	sc, isSys := conn.(syscall.Conn)
+	if !isSys {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	var (
+		buf   [256]byte
+		l     = uint32(len(buf))
+		errno syscall.Errno
+	)
+	if err := raw.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
+			uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&l)), 0)
+	}); err != nil || errno != 0 || l < tiTotRetrans+4 {
+		return
+	}
+	u32 := func(off int) int {
+		if int(l) < off+4 {
+			return -1
+		}
+		return int(binary.NativeEndian.Uint32(buf[off:]))
+	}
+	us := func(off int) time.Duration {
+		if int(l) < off+8 {
+			return -1
+		}
+		return time.Duration(binary.NativeEndian.Uint64(buf[off:])) * time.Microsecond
+	}
+	if !s.seen {
+		s.seen, s.peerWndMin, s.info.MaxBackoff = true, -1, 0
+	}
+	if b := int(buf[tiBackoff]); b > s.info.MaxBackoff {
+		s.info.MaxBackoff = b
+	}
+	if w := u32(tiSndWnd); w >= 0 && (s.peerWndMin < 0 || w < s.peerWndMin) {
+		s.peerWndMin = w
+	}
+	s.info.OK = true
+	s.info.MSS = u32(tiSndMSS)
+	s.info.Retrans = u32(tiTotRetrans)
+	s.info.Busy = us(tiBusy)
+	s.info.RwndLimited = us(tiRwndLimited)
+}
+
+func (s *tcpInfoSampler) result() TCPInfo {
+	out := s.info
+	out.PeerWndMin = s.peerWndMin
+	return out
 }

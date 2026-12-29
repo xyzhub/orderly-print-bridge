@@ -1274,6 +1274,11 @@ func (b *Bridge) sendRetrying(ctx context.Context, start time.Time, name string,
 		}
 		behind := b.backToBack(l)
 		s, err := b.Send(ctx, target, doneWait, parts()...)
+		if s.Stats.Connected {
+			// One line per tcp:// send that reached the printer: how the
+			// delivery went, for diagnosing a printer that pauses mid-ticket.
+			b.logf("printer %s: tcp send: %s", name, s.Stats)
+		}
 		if err != nil && s.Bytes == 0 && behind && l.recovery == nil && strings.HasPrefix(target, "tcp://") {
 			l.recut = true
 		}
